@@ -1,0 +1,32 @@
+{
+  "task": "color_badge",
+  "model_file": "color_badge_model.xml",
+  "model_type": "opencv_xml_mlp_v1",
+  "classes": [
+    "blue",
+    "red",
+    "green",
+    "yellow",
+    "white",
+    "none"
+  ],
+  "train_accuracy": 1.0,
+  "val_accuracy": 0.9917,
+  "per_class_val_accuracy": {
+    "blue": 1.0,
+    "red": 1.0,
+    "green": 0.9833,
+    "yellow": 1.0,
+    "white": 0.9667,
+    "none": 1.0
+  },
+  "n_train": 1440,
+  "n_val": 360,
+  "n_real_samples": 0,
+  "input_dim": 138,
+  "hidden_dim": 64,
+  "model_size_kb": 137.85,
+  "avg_inference_ms": 0.916,
+  "train_elapsed_s": 16.83,
+  "seed": 42
+}

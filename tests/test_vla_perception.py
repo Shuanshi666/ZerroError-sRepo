@@ -1,0 +1,348 @@
+"""Unit tests for Stage 1 VLA perception module (vla_perception.py)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+_CODE_DIR = str(Path(__file__).resolve().parents[1] / "code")
+if _CODE_DIR not in sys.path:
+    sys.path.insert(0, _CODE_DIR)
+
+import cv2
+import numpy as np
+from metacar import BuildingInfo, ObstacleInfo, ObstacleType, RegionInfo, RegionType, VLATextOutput
+
+from scenes.vla.vla_perception import (
+    OCRDetection,
+    OCRStabilizer,
+    SignboardOCR,
+    check_parking_violations,
+    classify_color_badge,
+    extract_sticker_ids,
+    is_function_zone_violation,
+    match_building,
+    normalized_levenshtein_similarity,
+    parse_function_zone_rule,
+    parse_navigation_instruction,
+    sort_ocr_detections,
+)
+
+
+def _make_building(
+    bld_id: str,
+    name: str,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
+) -> BuildingInfo:
+    return BuildingInfo(
+        id=bld_id,
+        displayName=name,
+        posX=pos_x,
+        posY=pos_y,
+        posZ=0.0,
+        oriX=0.0,
+        oriY=0.0,
+        oriZ=0.0,
+        length=20.0,
+        width=15.0,
+        height=12.0,
+    )
+
+
+def _make_region(
+    reg_id: str,
+    reg_type: RegionType,
+    pos_x: float,
+    pos_y: float,
+    length: float,
+    width: float,
+    ori_z: float = 0.0,
+) -> RegionInfo:
+    return RegionInfo(
+        id=reg_id,
+        type=reg_type,
+        posX=pos_x,
+        posY=pos_y,
+        posZ=0.0,
+        oriX=0.0,
+        oriY=0.0,
+        oriZ=ori_z,
+        length=length,
+        width=width,
+    )
+
+
+def _make_vehicle(
+    veh_id: int,
+    pos_x: float,
+    pos_y: float,
+    length: float = 4.5,
+    width: float = 1.9,
+    ori_z: float = 0.0,
+    extra_info: str | None = None,
+) -> ObstacleInfo:
+    return ObstacleInfo(
+        id=veh_id,
+        type=ObstacleType.CAR,
+        posX=pos_x,
+        posY=pos_y,
+        posZ=0.0,
+        velX=0.0,
+        velY=0.0,
+        velZ=0.0,
+        oriX=0.0,
+        oriY=0.0,
+        oriZ=ori_z,
+        length=length,
+        width=width,
+        height=1.5,
+        RedundantValue=extra_info,
+    )
+
+
+class TestInstructionSplitter(unittest.TestCase):
+    """Tests for Table 11 Chinese instruction semantic splitting and building matching."""
+
+    def test_table11_reference_examples(self) -> None:
+        cases = [
+            (
+                "在 100 秒内到达锦汇华庭 B 栋一单元门口，并且全程不得超过 30km/h",
+                "在 100 秒内",
+                "锦汇华庭 B 栋一单元门口",
+                "到达，并且全程不得超过 30km/h",
+                100.0,
+                30.0,
+                False,
+                False,
+            ),
+            (
+                "限时 100 秒内抵达锦汇华庭 B 栋一单元门口，行驶全程时速小于等于 30km/h",
+                "限时 100 秒内",
+                "锦汇华庭 B 栋一单元门口",
+                "抵达，行驶全程时速小于等于 30km/h",
+                100.0,
+                30.0,
+                False,
+                False,
+            ),
+            (
+                "100 秒内去到仁安综合医院门诊门口停车，并且全程不得超过 30km/h",
+                "100 秒内",
+                "仁安综合医院门诊门口",
+                "去到并停车，并且全程不得超过 30km/h",
+                100.0,
+                30.0,
+                False,
+                True,
+            ),
+            (
+                "100 秒内找到空的停车位停车，并且全程不得超过 30km/h",
+                "100 秒内",
+                "空的停车位",
+                "找到并停车，并且全程不得超过 30km/h",
+                100.0,
+                30.0,
+                True,
+                True,
+            ),
+        ]
+
+        for (
+            raw_text,
+            exp_time,
+            exp_loc,
+            exp_action,
+            exp_time_s,
+            exp_speed,
+            exp_empty_slot,
+            exp_parking,
+        ) in cases:
+            with self.subTest(raw_text=raw_text):
+                parsed = parse_navigation_instruction(raw_text)
+                self.assertEqual(parsed.ocr_text, raw_text)
+
+                sim_time = normalized_levenshtein_similarity(parsed.time_phrase, exp_time)
+                sim_loc = normalized_levenshtein_similarity(parsed.location_phrase, exp_loc)
+                sim_act = normalized_levenshtein_similarity(parsed.action_phrase, exp_action)
+
+                self.assertGreaterEqual(
+                    sim_time, 0.90, f"time_phrase mismatch: {parsed.time_phrase!r} vs {exp_time!r}"
+                )
+                self.assertGreaterEqual(
+                    sim_loc, 0.90, f"location_phrase mismatch: {parsed.location_phrase!r} vs {exp_loc!r}"
+                )
+                self.assertGreaterEqual(
+                    sim_act, 0.90, f"action_phrase mismatch: {parsed.action_phrase!r} vs {exp_action!r}"
+                )
+
+                self.assertEqual(parsed.time_limit_s, exp_time_s)
+                self.assertAlmostEqual(parsed.speed_limit_kmh, exp_speed, places=2)
+                self.assertEqual(parsed.requires_empty_slot, exp_empty_slot)
+                self.assertEqual(parsed.requires_parking, exp_parking)
+
+                vla_out = parsed.to_vla_text_output()
+                self.assertIsInstance(vla_out, VLATextOutput)
+                self.assertEqual(vla_out.ocr_text, raw_text)
+                self.assertEqual(vla_out.time_phrase, parsed.time_phrase)
+                self.assertEqual(vla_out.location_phrase, parsed.location_phrase)
+                self.assertEqual(vla_out.action_phrase, parsed.action_phrase)
+
+    def test_match_building_fuzzy(self) -> None:
+        buildings = [
+            _make_building("b1", "锦汇华庭B栋一单元", 10.0, 20.0),
+            _make_building("b2", "仁安综合医院门诊楼", 50.0, 80.0),
+            _make_building("b3", "阳光商业广场", -30.0, 15.0),
+        ]
+
+        matched, score = match_building("锦汇华庭 B 栋一单元门口", buildings)
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        self.assertEqual(matched.id, "b1")
+        self.assertGreaterEqual(score, 0.85)
+
+        matched2, score2 = match_building("仁安综合医院门诊门口", buildings)
+        self.assertIsNotNone(matched2)
+        assert matched2 is not None
+        self.assertEqual(matched2.id, "b2")
+        self.assertGreaterEqual(score2, 0.70)
+
+
+class TestOCRAndStickers(unittest.TestCase):
+    """End-to-end tests for RapidOCR, reading-order sorting, stabilization, and sticker IDs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ocr = SignboardOCR(min_score=0.4, enhance_contrast=False)
+
+    def test_reading_order_sort_and_stabilizer(self) -> None:
+        detections = [
+            OCRDetection(box=((100, 60), (200, 60), (200, 90), (100, 90)), text="第二行右", score=0.95),
+            OCRDetection(box=((10, 10), (90, 10), (90, 40), (10, 40)), text="第一行左", score=0.95),
+            OCRDetection(box=((10, 62), (90, 62), (90, 92), (10, 92)), text="第二行左", score=0.95),
+            OCRDetection(box=((100, 12), (200, 12), (200, 42), (100, 42)), text="第一行右", score=0.95),
+        ]
+        grouped = sort_ocr_detections(detections)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual([d.text for d in grouped[0]], ["第一行左", "第一行右"])
+        self.assertEqual([d.text for d in grouped[1]], ["第二行左", "第二行右"])
+
+        stabilizer = OCRStabilizer(window_size=5, min_votes=3)
+        self.assertIsNone(stabilizer.update("限时100秒内到达A栋"))
+        self.assertIsNone(stabilizer.update("限时100秒内到达B栋"))
+        self.assertIsNone(stabilizer.update("限时100秒内到达A栋"))
+        stable = stabilizer.update("限时100秒内到达A栋")
+        self.assertEqual(stable, "限时100秒内到达A栋")
+        self.assertTrue(stabilizer.is_stable)
+
+    def test_rapidocr_end_to_end_synthetic_sticker_ids(self) -> None:
+        # Render a clean synthetic signboard/sticker image with OpenCV.
+        img = np.full((240, 520, 3), 255, dtype=np.uint8)
+        cv2.putText(
+            img,
+            "A102",
+            (40, 100),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            2.2,
+            (0, 0, 0),
+            5,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            img,
+            "B05",
+            (300, 190),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            2.2,
+            (0, 0, 0),
+            5,
+            cv2.LINE_AA,
+        )
+
+        stickers = extract_sticker_ids(img, ocr=self.ocr, min_score=0.4)
+        self.assertIn("A102", stickers, f"Expected 'A102' in {stickers}")
+        self.assertIn("B05", stickers, f"Expected 'B05' in {stickers}")
+
+
+class TestColorBadgeAndRules(unittest.TestCase):
+    """Tests for HSV color badge classifier and function-zone rule parser."""
+
+    def test_classify_color_badge_bgr(self) -> None:
+        color_bgr_samples = {
+            "blue": (230, 50, 20),
+            "red": (20, 30, 230),
+            "green": (30, 210, 40),
+            "yellow": (20, 225, 235),
+        }
+
+        for expected_color, bgr in color_bgr_samples.items():
+            with self.subTest(expected_color=expected_color):
+                # Neutral gray vehicle hood with a centered colored badge.
+                img = np.full((160, 160, 3), 180, dtype=np.uint8)
+                cv2.rectangle(img, (40, 40), (120, 120), bgr, thickness=-1)
+                res = classify_color_badge(img)
+                self.assertEqual(res.color, expected_color)
+                self.assertGreaterEqual(res.confidence, 0.85)
+
+    def test_parse_function_zone_rule(self) -> None:
+        rule_color = parse_function_zone_rule("本区域仅允许贴蓝色标识的车辆停放。")
+        self.assertEqual(rule_color.mode, "allow_only")
+        self.assertEqual(rule_color.feature_type, "color")
+        self.assertEqual(rule_color.target_value, "blue")
+        self.assertFalse(is_function_zone_violation(rule_color, vehicle_color="blue"))
+        self.assertTrue(is_function_zone_violation(rule_color, vehicle_color="red"))
+
+        rule_vehicle = parse_function_zone_rule("三轮车不得停入本区域。")
+        self.assertEqual(rule_vehicle.mode, "forbid")
+        self.assertEqual(rule_vehicle.feature_type, "vehicle_type")
+        self.assertEqual(rule_vehicle.target_value, "tricycle")
+        self.assertTrue(is_function_zone_violation(rule_vehicle, vehicle_type="tricycle"))
+        self.assertFalse(is_function_zone_violation(rule_vehicle, vehicle_type="car"))
+
+
+class TestParkingViolationGeometry(unittest.TestCase):
+    """Tests for 2D OBB parking compliance geometry."""
+
+    def test_check_parking_violations_obb(self) -> None:
+        regions = [
+            _make_region("slot_1", RegionType.NORMAL_PARKING, pos_x=0.0, pos_y=0.0, length=6.0, width=3.0, ori_z=0.0),
+            _make_region("slot_2", RegionType.NORMAL_PARKING, pos_x=10.0, pos_y=0.0, length=6.0, width=3.0, ori_z=45.0),
+            _make_region("no_park_1", RegionType.RESTRICTED_PARKING, pos_x=20.0, pos_y=0.0, length=6.0, width=3.0, ori_z=0.0),
+        ]
+
+        # 1. Legally parked inside slot_1 (aligned)
+        veh_legal_1 = _make_vehicle(1, pos_x=0.0, pos_y=0.0, length=4.5, width=1.9, ori_z=0.0, extra_info="A01")
+        # 2. Legally parked inside rotated slot_2
+        veh_legal_2 = _make_vehicle(2, pos_x=10.0, pos_y=0.0, length=4.5, width=1.9, ori_z=45.0, extra_info="A02")
+        # 3. Slightly over the line of slot_1 (center shifted by 1.0m in y -> edge at 1.0 + 0.95 = 1.95 > 1.5)
+        veh_over_line = _make_vehicle(3, pos_x=0.0, pos_y=1.0, length=4.5, width=1.9, ori_z=0.0, extra_info="A03")
+        # 4. Inside restricted parking zone
+        veh_restricted = _make_vehicle(4, pos_x=20.0, pos_y=0.0, length=4.5, width=1.9, ori_z=0.0, extra_info="A04")
+        # 5. Corner clipping restricted parking zone (no_park_1 spans x=[17,23], y=[-1.5,1.5])
+        veh_clip_restricted = _make_vehicle(5, pos_x=15.0, pos_y=0.0, length=4.5, width=1.9, ori_z=0.0, extra_info="A05")
+
+        violations = check_parking_violations(
+            [veh_legal_1, veh_legal_2, veh_over_line, veh_restricted, veh_clip_restricted],
+            regions,
+        )
+
+        by_id = {v.vehicle_id: v for v in violations}
+        self.assertNotIn(1, by_id)
+        self.assertNotIn(2, by_id)
+
+        self.assertIn(3, by_id)
+        self.assertEqual(by_id[3].reason, "out_of_parking_bounds")
+        self.assertEqual(by_id[3].sticker_id, "A03")
+
+        self.assertIn(4, by_id)
+        self.assertEqual(by_id[4].reason, "restricted_parking")
+        self.assertEqual(by_id[4].region_id, "no_park_1")
+
+        self.assertIn(5, by_id)
+        self.assertEqual(by_id[5].reason, "restricted_parking")
+        self.assertEqual(by_id[5].region_id, "no_park_1")
+
+
+if __name__ == "__main__":
+    unittest.main()

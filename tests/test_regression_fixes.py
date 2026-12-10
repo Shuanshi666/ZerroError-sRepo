@@ -1,0 +1,1181 @@
+"""Regression tests reproducing real MetaCar log failures and verifying all fixes.
+
+Covers:
+1. MetaCar CW ori_z (+90 deg = -y) lane matching & lane change (e11)
+2. Left-lane overtake (e14) & complex multi-vehicle overtake (e15) triggering and returning
+3. 15-deg uphill slope spot parking (e16) with a stationary vehicle 7.4 m past the stop line
+4. Vertical bay parking (e21) under MetaCar CW ori_z kinematics + endpoint fallback
+5. VLA Text Navigation (文字导航): comma-less instruction parsing, building A* navigation,
+   empty-slot selection, speed <= 30 km/h, and VLATextOutput emission.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+_CODE_DIR = str(Path(__file__).resolve().parents[1] / "code")
+if _CODE_DIR not in sys.path:
+    sys.path.insert(0, _CODE_DIR)
+
+from metacar import (  # noqa: E402
+    BorderInfo,
+    BuildingInfo,
+    CameraFrame,
+    DrivingType,
+    GearMode,
+    LaneInfo,
+    LineType,
+    MainVehicleInfo,
+    ObstacleInfo,
+    ObstacleType,
+    PoseGnss,
+    RegionInfo,
+    RegionType,
+    RoadInfo,
+    SceneStaticData,
+    SceneStatus,
+    SensorInfo,
+    SimCarMsg,
+    SubSceneInfo,
+    TrafficLightGroupInfo,
+    TrafficLightInfo,
+    TrafficLightState,
+    TrafficSignType,
+    Vector2,
+    Vector3,
+    VLAExtension,
+)
+
+from core import (  # noqa: E402
+    CoreConfig,
+    LongitudinalController,
+    OBB2D,
+    ParkingPhase,
+    ParkingPlanner,
+    ParkingSlot,
+    ParkingType,
+    TrafficLightMonitor,
+    angle_diff,
+    build_reference_path,
+    infer_parking_slot_from_endpoint,
+    metacar_ori_z_to_yaw,
+    obb_corners,
+    obb_distance,
+    project_obstacles,
+)
+from scenes.elements.e11_lane_change import LaneChangeController, LaneChangeState  # noqa: E402
+from scenes.elements.e14_left_overtake import LeftOvertakeController, OvertakeState  # noqa: E402
+from scenes.elements.e15_complex_overtake import ComplexOvertakeController, ComplexOvertakeState  # noqa: E402
+from scenes.elements.e16_slope_parking import SlopeParkingController  # noqa: E402
+from scenes.elements.e18_crossroad import CrossroadController  # noqa: E402
+from scenes.elements.e19_unprotected_left import UnprotectedLeftController  # noqa: E402
+from scenes.elements.e20_pedestrian_right import PedestrianRightController  # noqa: E402
+from scenes.elements.e21_vertical_parking import VerticalParkingController  # noqa: E402
+from scenes.elements.e22_parallel_parking import ParallelParkingController  # noqa: E402
+from scenes.elements.e23_irregular_parking import IrregularParkingController  # noqa: E402
+from scenes.elements.e25_green_no_entry import GreenNoEntryController  # noqa: E402
+from scenes.vla.vla_perception import OCRResult, parse_navigation_instruction  # noqa: E402
+from scenes.vla.vla_text_navigation import (  # noqa: E402
+    VLANavState,
+    VLATextNavigationController,
+    find_nearest_empty_vla_slot,
+    plan_vla_grid_path,
+)
+
+
+def _make_lane(
+    lane_id: str,
+    x: float,
+    y_start: float,
+    y_end: float,
+    width: float = 3.5,
+    left_type: LineType = LineType.DASH_LINE,
+    right_type: LineType = LineType.SIDE_LINE,
+    left_lane_id: str = "",
+    right_lane_id: str = "",
+) -> LaneInfo:
+    ys = np.linspace(y_start, y_end, 41)
+    pts = [Vector2(x, float(y)) for y in ys]
+    # Left border in travel direction: when moving -y, left is +x; when moving +y, left is -x
+    sign = 1.0 if y_end < y_start else -1.0
+    lb = BorderInfo.model_construct(path_points=[Vector2(x + sign * 0.5 * width, float(y)) for y in ys], type=left_type)
+    rb = BorderInfo.model_construct(path_points=[Vector2(x - sign * 0.5 * width, float(y)) for y in ys], type=right_type)
+    return LaneInfo.model_construct(
+        id=lane_id,
+        path_points=pts,
+        width=width,
+        left_border=lb,
+        right_border=rb,
+        left_lane_id=left_lane_id,
+        right_lane_id=right_lane_id,
+    )
+
+
+def _make_msg(
+    x: float,
+    y: float,
+    z: float = 0.0,
+    ori_z_deg: float = 90.0,
+    ori_y_deg: float = 0.0,
+    speed: float = 0.0,
+    obstacles: list[ObstacleInfo] | None = None,
+    end_point: tuple[float, float, float] | None = None,
+    used_time: float = 0.0,
+    sub_scene_name: str = "test",
+    traffic_light_groups: list[TrafficLightGroupInfo] | None = None,
+) -> SimCarMsg:
+    pose = PoseGnss.model_construct(
+        pos_x=x,
+        pos_y=y,
+        pos_z=z,
+        vel_x=speed,
+        vel_y=0.0,
+        vel_z=0.0,
+        ori_x=0.0,
+        ori_y=ori_y_deg,
+        ori_z=ori_z_deg,
+    )
+    mv = MainVehicleInfo.model_construct(
+        id=1,
+        speed=speed,
+        gear=GearMode.DRIVE,
+        throttle=0.0,
+        brake=0.0,
+        steering=0.0,
+        length=4.8,
+        width=1.9,
+        height=1.5,
+        left_blinker_on=False,
+        right_blinker_on=False,
+        hazard_lights_on=False,
+        brake_lights_on=False,
+        headlights_on=False,
+    )
+    ep = Vector3(*end_point) if end_point is not None else None
+    status = SceneStatus.model_construct(sub_scene_name=sub_scene_name, end_point=ep, time_limit=200.0, used_time=used_time)
+    return SimCarMsg.model_construct(
+        main_vehicle=mv,
+        pose_gnss=pose,
+        obstacles=obstacles or [],
+        sensor=SensorInfo.model_construct(ego_rgb_cams=[], v2x_cams=[]),
+        traffic_light_groups=traffic_light_groups or [],
+        scene_status=status,
+        trajectory=[],
+    )
+
+
+def _make_obs(
+    oid: int,
+    otype: ObstacleType,
+    x: float,
+    y: float,
+    ori_z_deg: float = 90.0,
+    vx: float = 0.0,
+    vy: float = 0.0,
+    length: float = 4.5,
+    width: float = 1.9,
+    extra_info: str | None = None,
+) -> ObstacleInfo:
+    return ObstacleInfo(
+        id=oid,
+        type=otype,
+        posX=x,
+        posY=y,
+        posZ=0.0,
+        velX=vx,
+        velY=vy,
+        velZ=0.0,
+        oriX=0.0,
+        oriY=0.0,
+        oriZ=ori_z_deg,
+        length=length,
+        width=width,
+        height=1.5,
+        RedundantValue=extra_info,
+    )
+
+
+def _step_metacar_kinematics(
+    x: float,
+    y: float,
+    ori_z_deg: float,
+    v: float,
+    vc,
+    dt: float = 0.05,
+    slope_rad: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Kinematic bicycle plant using EXACT MetaCar CW ori_z and steering convention."""
+    yaw = metacar_ori_z_to_yaw(ori_z_deg)
+    a_grav = 9.81 * math.sin(slope_rad)
+    if vc.gear == GearMode.PARKING:
+        a = -math.copysign(min(abs(v) / dt, 10.0), v) if abs(v) > 1e-4 else 0.0
+        v_next = 0.0 if abs(v) < 0.25 else v + a * dt
+    elif vc.gear == GearMode.REVERSE:
+        # Reverse: throttle drives negative v, brake opposes motion
+        a_drive = -5.5 * vc.throttle
+        a_brake = (8.0 * vc.brake if v < 0.0 else -8.0 * vc.brake) if abs(v) > 1e-3 else 0.0
+        a = a_drive + a_brake - a_grav
+        if abs(v) <= 0.02 and vc.brake >= 0.4:
+            v_next = 0.0
+        else:
+            v_next = v + a * dt
+    else:
+        a_drive = 5.5 * vc.throttle
+        a_brake = (-8.0 * vc.brake if v > 0.0 else 8.0 * vc.brake) if abs(v) > 1e-3 else 0.0
+        a = a_drive + a_brake - a_grav - 0.01 * v
+        if abs(v) <= 0.03 and vc.brake >= 0.35 and abs(a_grav) <= 8.0 * vc.brake:
+            v_next = 0.0
+        else:
+            v_next = v + a * dt
+
+    delta = -vc.steering * math.radians(35.0)
+    yaw_rate = (v_next / 2.85) * math.tan(delta)
+    yaw_next = yaw + yaw_rate * dt
+    x_next = x + v_next * math.cos(yaw) * dt
+    y_next = y + v_next * math.sin(yaw) * dt
+    ori_z_next = (-math.degrees(yaw_next)) % 360.0
+    return x_next, y_next, ori_z_next, v_next
+
+
+class _MockSignboardOCR:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def recognize(self, image, **kwargs) -> OCRResult:
+        return OCRResult(text=self._text, lines=[self._text], detections=[])
+
+
+class TestRegressionFixes(unittest.TestCase):
+    """End-to-end regression tests for real MetaCar failure modes."""
+
+    def test_metacar_cw_heading_lane_change_e11(self) -> None:
+        """e11 must match true -y lane (not oncoming +y lane!) and change lanes cleanly."""
+        # Ego starts at x=-2.0, y=-2.0 heading -y (ori_z=+90). Target lane is x=+1.5 (left of -y!).
+        # Oncoming lane exists at x=+5.5 heading +y (previously matched wrongly by ori_z=+90!).
+        lane_r = _make_lane("L_right", -2.0, 0.0, -70.0, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE, left_lane_id="L_left")
+        lane_l = _make_lane("L_left", 1.5, 0.0, -70.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE, right_lane_id="L_right")
+        lane_opp = _make_lane("L_opp", 5.5, -70.0, 0.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+
+        road = RoadInfo.model_construct(
+            id="R1",
+            begin_pos=Vector3(0.0, 0.0, 0.0),
+            end_pos=Vector3(0.0, -70.0, 0.0),
+            driving_type=DrivingType.MOTOR_VEHICLE_ALLOWED,
+            traffic_sign_type=TrafficSignType.NO_SIGN,
+            stop_line=[],
+            predecessor_ids=[],
+            successor_ids=[],
+            lanes=[lane_r, lane_l, lane_opp],
+        )
+        route = [Vector3(1.5, float(y), 0.0) for y in np.linspace(0.0, -60.0, 61)]
+        sub = SubSceneInfo.model_construct(name="车辆变道", start_point=Vector3(-2.0, -2.0, 0.0), end_point=Vector3(1.5, -55.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = LaneChangeController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -2.0, -2.0, 90.0, 0.0
+        saw_changing = False
+        for k in range(260):
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, end_point=(1.5, -55.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            if ctrl.state == LaneChangeState.CHANGING:
+                saw_changing = True
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            # Must NEVER U-turn and drive backwards (+y)!
+            self.assertLessEqual(y, -1.5, f"Ego drove backwards to y={y:.2f}!")
+            if y <= -54.0:
+                break
+
+        self.assertTrue(saw_changing, "LaneChangeController never entered CHANGING state!")
+        self.assertLess(abs(x - 1.5), 0.6, f"Did not reach target lane x=1.5 (ended at x={x:.2f})")
+
+    def test_left_overtake_triggers_and_returns_e14(self) -> None:
+        """e14 must trigger left overtake on 80m -y road with slow lead car and return to right lane."""
+        lane_r = _make_lane("L_slow", -6.0, 0.0, -90.0, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE, left_lane_id="L_fast")
+        lane_l = _make_lane("L_fast", -2.5, 0.0, -90.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE, right_lane_id="L_slow")
+        lane_opp = _make_lane("L_opp", 1.5, -90.0, 0.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+
+        road = RoadInfo.model_construct(
+            id="R1",
+            begin_pos=Vector3(-4.0, 0.0, 0.0),
+            end_pos=Vector3(-4.0, -90.0, 0.0),
+            driving_type=DrivingType.MOTOR_VEHICLE_ALLOWED,
+            traffic_sign_type=TrafficSignType.NO_SIGN,
+            stop_line=[],
+            predecessor_ids=[],
+            successor_ids=[],
+            lanes=[lane_r, lane_l, lane_opp],
+        )
+        route = [Vector3(-6.0, float(y), 0.0) for y in np.linspace(-2.0, -82.0, 81)]
+        sub = SubSceneInfo.model_construct(name="左侧车道超车", start_point=Vector3(-6.0, -2.0, 0.0), end_point=Vector3(-6.0, -82.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = LeftOvertakeController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -6.0, -2.0, 90.0, 0.0
+        lead_y = -24.0
+        seen_states = set()
+        max_left_x = x
+
+        for k in range(420):
+            # Slow lead car moving at 2.0 m/s in -y, reporting local vel_x=+2.0 just like MetaCar!
+            lead_obs = _make_obs(10, ObstacleType.CAR, x=-6.0, y=lead_y, ori_z_deg=90.0, vx=2.0, vy=0.0)
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, obstacles=[lead_obs], end_point=(-6.0, -82.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            seen_states.add(ctrl.state)
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            lead_y = max(-68.0, lead_y - 2.0 * 0.05)
+            max_left_x = max(max_left_x, x)
+            if y <= -81.0:
+                break
+
+        self.assertIn(OvertakeState.CHANGE_LEFT, seen_states, f"Never triggered CHANGE_LEFT! states={seen_states}")
+        self.assertIn(OvertakeState.PASSING, seen_states, f"Never entered PASSING! states={seen_states}")
+        self.assertIn(OvertakeState.RETURN_RIGHT, seen_states, f"Never returned right! states={seen_states}")
+        self.assertGreater(max_left_x, -3.5, f"Did not move into left lane (max_x={max_left_x:.2f})")
+        self.assertLess(abs(x - (-6.0)), 1.0, f"Did not return to target lane x=-6.0 (ended at x={x:.2f})")
+
+    def test_complex_overtake_triggers_and_passes_e15(self) -> None:
+        """e15 must actively initiate left-lane overtaking in multi-lane -y traffic."""
+        lane_0 = _make_lane("L0", -1.88, 0.0, -155.0, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE, left_lane_id="L1")
+        lane_1 = _make_lane("L1", 1.62, 0.0, -155.0, left_type=LineType.DASH_LINE, right_type=LineType.DASH_LINE, left_lane_id="L2", right_lane_id="L0")
+        lane_2 = _make_lane("L2", 5.12, 0.0, -155.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE, right_lane_id="L1")
+        lane_opp = _make_lane("L_opp", 9.0, -155.0, 0.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+
+        road = RoadInfo.model_construct(
+            id="R1",
+            begin_pos=Vector3(0.0, 0.0, 0.0),
+            end_pos=Vector3(0.0, -155.0, 0.0),
+            driving_type=DrivingType.MOTOR_VEHICLE_ALLOWED,
+            traffic_sign_type=TrafficSignType.NO_SIGN,
+            stop_line=[],
+            predecessor_ids=[],
+            successor_ids=[],
+            lanes=[lane_0, lane_1, lane_2, lane_opp],
+        )
+        route = [Vector3(-1.88, float(y), 0.0) for y in np.linspace(-2.0, -150.0, 149)]
+        sub = SubSceneInfo.model_construct(name="复杂路况超车", start_point=Vector3(-1.88, -2.0, 0.0), end_point=Vector3(-1.88, -150.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = ComplexOvertakeController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -1.88, -2.0, 90.0, 0.0
+        lead_y = -25.0
+        seen_states = set()
+        for k in range(360):
+            obs_list = [
+                _make_obs(20, ObstacleType.CAR, x=-1.88, y=lead_y, ori_z_deg=90.0, vx=2.5, vy=0.0),
+                _make_obs(21, ObstacleType.CAR, x=1.62, y=-80.0, ori_z_deg=90.0, vx=5.0, vy=0.0),
+            ]
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, obstacles=obs_list, end_point=(-1.88, -150.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            seen_states.add(ctrl.state)
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            lead_y -= 2.5 * 0.05
+            if y <= -140.0:
+                break
+
+        self.assertIn(ComplexOvertakeState.CHANGE_LEFT, seen_states, f"e15 never entered CHANGE_LEFT! states={seen_states}")
+        self.assertIn(ComplexOvertakeState.PASSING, seen_states, f"e15 never entered PASSING! states={seen_states}")
+
+    def test_slope_parking_15deg_with_parked_car_past_stopline_e16(self) -> None:
+        """Reproduces SlopeParkingController_latest.csv: 15-deg uphill + car parked 7.4m past stop line."""
+        slope_rad = math.radians(15.0)
+        ys = np.linspace(-2.0, -82.0, 161)
+        zs = (np.abs(ys) - 2.0) * math.tan(slope_rad)
+        route = [Vector3(-1.9, float(y), float(z)) for y, z in zip(ys, zs)]
+        sub = SubSceneInfo.model_construct(name="上下坡驻车", start_point=Vector3(-1.9, -2.0, 0.0), end_point=Vector3(-1.9, -82.0, float(zs[-1])))
+        static = SceneStaticData.model_construct(roads=[], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = SlopeParkingController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -1.9, -2.0, 90.0, 0.0
+        # Parked obstacle car 7.4m BEYOND the stop line (exact geometry from SlopeParkingController_latest.csv!)
+        parked_car = _make_obs(30, ObstacleType.CAR, x=-1.9, y=-89.4, ori_z_deg=90.0, vx=0.0, vy=0.0)
+
+        min_v = 0.0
+        max_abs_steer = 0.0
+        hold_frames = 0
+        for k in range(600):  # 30s
+            z = max(0.0, (-y - 2.0)) * math.tan(slope_rad)
+            msg = _make_msg(
+                x, y, z=z, ori_z_deg=ori_z, ori_y_deg=-15.0, speed=v,
+                obstacles=[parked_car], end_point=(-1.9, -82.0, float(zs[-1])), used_time=k * 0.05,
+            )
+            vc = ctrl.step(msg, [], dt=0.05)
+            max_abs_steer = max(max_abs_steer, abs(vc.steering))
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05, slope_rad=slope_rad)
+            min_v = min(min_v, v)
+            if vc.gear == GearMode.PARKING and abs(v) < 0.05:
+                hold_frames += 1
+            if hold_frames >= 105:  # >= 5.25s
+                break
+
+        stop_err = math.hypot(x - (-1.9), y - (-82.0))
+        self.assertGreaterEqual(hold_frames, 100, f"Failed to hold 5s on 15-deg slope (hold_frames={hold_frames}, y={y:.2f}, v={v:.2f})")
+        self.assertLessEqual(stop_err, 0.20, f"Slope stop error {stop_err:.3f} m exceeded 0.20 m!")
+        self.assertGreaterEqual(min_v, -0.05, f"Slope rollback detected: min_v={min_v:.3f} m/s")
+        self.assertLess(max_abs_steer, 0.15, f"Unexpected steering whip on straight slope: {max_abs_steer:.2f}")
+
+    def test_vertical_parking_metacar_cw_ori_z_e21(self) -> None:
+        """e21 must plan and reverse-park properly under MetaCar CW ori_z + fallback without PARKING_SLOT."""
+        route = [Vector3(-2.0, float(y), 0.0) for y in np.linspace(30.0, -5.0, 71)]
+        sub = SubSceneInfo.model_construct(name="垂直车道泊车", start_point=Vector3(-2.0, 30.0, 0.0), end_point=Vector3(-7.0, 0.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = VerticalParkingController()
+        ctrl.on_start(static)
+        # Slot centered at (-7.0, 0.0) with MetaCar ori_z = 0 deg (facing +x toward aisle x=-2)
+        slot_obs = _make_obs(1, ObstacleType.PARKING_SLOT, x=-7.0, y=0.0, ori_z_deg=0.0, length=5.5, width=2.6)
+        x, y, ori_z, v = -2.0, 20.0, 90.0, 0.0
+        seen_phases = set()
+        for k in range(700):
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, obstacles=[slot_obs], end_point=(-7.0, 0.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            if ctrl._parking_active:
+                seen_phases.add(ctrl.parking.phase)
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            if ctrl.parking.phase == ParkingPhase.DONE:
+                break
+
+        self.assertIn(ParkingPhase.APPROACH, seen_phases)
+        self.assertIn(ParkingPhase.REVERSE_ARC, seen_phases)
+        self.assertIn(ParkingPhase.STRAIGHTEN, seen_phases)
+        self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE, f"Did not reach DONE; phases={seen_phases}, pos=({x:.2f},{y:.2f})")
+        self.assertLess(math.hypot(x - (-7.0), y - 0.0), 0.85, f"Ended too far from slot: ({x:.2f},{y:.2f})")
+
+        # Also verify endpoint fallback when PARKING_SLOT obstacle is absent
+        neighbor_car = _make_obs(2, ObstacleType.CAR, x=-7.0, y=3.0, ori_z_deg=0.0, length=4.6, width=1.9)
+        fb = infer_parking_slot_from_endpoint(
+            Vector3(-7.0, 0.0, 0.0), ego_x=-2.0, ego_y=8.0, ego_yaw_rad=-math.pi / 2.0,
+            obstacles=[neighbor_car], parking_type=ParkingType.VERTICAL,
+        )
+        self.assertIsNotNone(fb)
+        assert fb is not None
+        self.assertAlmostEqual(fb.center_x, -7.0, places=2)
+        self.assertAlmostEqual(fb.center_y, 0.0, places=2)
+
+    def test_project_obstacles_handles_metacar_local_velocity(self) -> None:
+        """project_obstacles must recover true lon_speed when MetaCar sends local vel_x along -y."""
+        pts = np.array([[0.0, 0.0, 0.0], [0.0, -80.0, 0.0]], dtype=np.float64)
+        path = build_reference_path(pts, spacing=1.0, smooth_passes=0)
+        lead_car = _make_obs(1, ObstacleType.CAR, x=0.0, y=-30.0, ori_z_deg=90.0, vx=3.2, vy=0.0)
+        proj = project_obstacles([lead_car], path=path, ego_s=5.0, ego_speed=5.0)
+        self.assertEqual(len(proj), 1)
+        self.assertAlmostEqual(proj[0].lon_speed, 3.2, places=2)
+
+    def test_vla_text_navigation_building_and_empty_slot(self) -> None:
+        """End-to-end test of VLA Text Navigation (文字导航): OCR -> VLATextOutput -> A* -> stop / empty slot."""
+        # 1. Comma-less OCR and header prefix parsing
+        p1 = parse_navigation_instruction("任务说明：在100秒内到达锦汇华庭B栋一单元门口并且全程不得超过30km/h")
+        self.assertEqual(p1.time_phrase, "在100秒内")
+        self.assertEqual(p1.location_phrase, "锦汇华庭B栋一单元门口")
+        self.assertIn("到达", p1.action_phrase)
+        self.assertIn("30km/h", p1.action_phrase)
+        self.assertAlmostEqual(p1.speed_limit_kmh, 30.0, places=1)
+
+        # 2. Building navigation with an intervening obstacle building requiring A* detour
+        bld_blocker = BuildingInfo(id="b_mid", displayName="中央花坛", posX=0.0, posY=-20.0, posZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0, length=8.0, width=8.0, height=5.0)
+        bld_target = BuildingInfo(id="b1", displayName="锦汇华庭B栋一单元", posX=0.0, posY=-48.0, posZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0, length=12.0, width=10.0, height=12.0)
+        reg_free = RegionInfo(id="r_free", type=RegionType.NORMAL_PARKING, posX=15.0, posY=-15.0, posZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0, length=5.5, width=2.8)
+        reg_no = RegionInfo(id="r_no", type=RegionType.RESTRICTED_PARKING, posX=15.0, posY=-5.0, posZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0, length=5.5, width=2.8)
+        vla_ext = VLAExtension(BuildingInfos=[bld_blocker, bld_target], Regions=[reg_free, reg_no])
+        static = SceneStaticData.model_construct(roads=[], route=[], sub_scenes=[], vla_extension=vla_ext)
+
+        # Verify A* avoids blocker building
+        path = plan_vla_grid_path((0.0, 0.0), (0.0, -39.0), buildings=[bld_blocker, bld_target], regions=[reg_free, reg_no])
+        self.assertGreater(len(path), 5)
+        for pt in path.points:
+            in_blocker = abs(pt[0] - 0.0) < 3.8 and abs(pt[1] - (-20.0)) < 3.8
+            self.assertFalse(in_blocker, f"A* path cut through blocker building at ({pt[0]:.1f}, {pt[1]:.1f})")
+
+        # Run full VLATextNavigationController loop with mock signboard OCR
+        mock_ocr = _MockSignboardOCR("在100秒内到达锦汇华庭B栋一单元门口，并且全程不得超过30km/h")
+        ctrl = VLATextNavigationController(ocr=mock_ocr, ocr_interval_frames=1)
+        ctrl.on_start(static)
+        dummy_frame = CameraFrame(id="front_cam", frame=np.full((120, 160, 3), 255, dtype=np.uint8))
+
+        x, y, ori_z, v = 0.0, 0.0, 90.0, 0.0
+        max_speed_kmh = 0.0
+        last_vla = None
+        for k in range(500):
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, used_time=k * 0.05)
+            vc, vla_out = ctrl.step(msg, [dummy_frame], dt=0.05)
+            if vla_out is not None:
+                last_vla = vla_out
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            max_speed_kmh = max(max_speed_kmh, abs(v) * 3.6)
+            if ctrl.state == VLANavState.HOLD_DONE:
+                break
+
+        self.assertIsNotNone(last_vla)
+        assert last_vla is not None and last_vla.text_info is not None
+        self.assertEqual(last_vla.text_info.time_phrase, "在100秒内")
+        self.assertEqual(last_vla.text_info.location_phrase, "锦汇华庭B栋一单元门口")
+        self.assertEqual(ctrl.state, VLANavState.HOLD_DONE, f"VLA did not finish navigation (state={ctrl.state}, pos=({x:.1f},{y:.1f}))")
+        self.assertLessEqual(max_speed_kmh, 30.0, f"VLA exceeded 30 km/h: {max_speed_kmh:.2f} km/h")
+
+        # 3. Empty slot selection must ignore restricted region and occupied bay
+        occupied_reg = RegionInfo(id="r_occ", type=RegionType.NORMAL_PARKING, posX=10.0, posY=-10.0, posZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0, length=5.5, width=2.8)
+        occ_car = _make_obs(50, ObstacleType.CAR, x=10.0, y=-10.0, ori_z_deg=0.0)
+        slot = find_nearest_empty_vla_slot(0.0, 0.0, [reg_no, occupied_reg, reg_free], [occ_car])
+        self.assertIsNotNone(slot)
+        assert slot is not None
+        self.assertAlmostEqual(slot.center_x, 15.0, places=2)
+        self.assertAlmostEqual(slot.center_y, -15.0, places=2)
+
+    def test_lane_change_4m_spacing_reaches_target_lane_e11(self) -> None:
+        """Reproduces LaneChangeController_latest.csv: 4.0m lane spacing (-2 -> -6) with route on old lane."""
+        lane_0 = _make_lane("0", x=-2.0, y_start=0.0, y_end=-70.0, width=4.0, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE, right_lane_id="1")
+        lane_1 = _make_lane("1", x=-6.0, y_start=0.0, y_end=-70.0, width=4.0, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE, left_lane_id="0")
+        road = RoadInfo.model_construct(id="r0", lanes=[lane_0, lane_1])
+        # Route stays on old lane x=-2.0 while end_point is in target lane x=-6.0!
+        route = [Vector3(-2.0, float(y), 0.0) for y in np.linspace(-2.0, -52.0, 51)]
+        sub = SubSceneInfo.model_construct(name="车辆变道", start_point=Vector3(-2.0, -2.0, 0.0), end_point=Vector3(-6.0, -52.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = LaneChangeController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -2.0, -2.0, 90.0, 0.0
+        obs_list = [
+            _make_obs(1, ObstacleType.CAR, x=-2.0, y=-34.0, ori_z_deg=90.0, vx=0.0, vy=0.0),
+        ]
+        for k in range(360):
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, obstacles=obs_list, end_point=(-6.0, -52.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            if y <= -51.5:
+                break
+
+        self.assertEqual(ctrl.state, LaneChangeState.FOLLOW_TARGET, f"Did not complete lane change: state={ctrl.state}")
+        self.assertLess(abs(x - (-6.0)), 0.35, f"Did not reach target lane x=-6.0 (ended at x={x:.2f}, y={y:.2f})")
+        self.assertLess(math.hypot(x - (-6.0), y - (-52.0)), 1.0, f"Ended too far from end_point: ({x:.2f}, {y:.2f})")
+
+    def test_left_overtake_slow_car_completes_without_early_abort_e14(self) -> None:
+        """Reproduces LeftOvertakeController_latest.csv: must pass 3.07 m/s lead car and NOT cut back behind it."""
+        lane_left = _make_lane("0", x=1.9, y_start=0.0, y_end=-90.0, width=3.8, left_type=LineType.SIDE_LINE, right_type=LineType.DASH_LINE, right_lane_id="1")
+        lane_right = _make_lane("1", x=-1.9, y_start=0.0, y_end=-90.0, width=3.8, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE, left_lane_id="0")
+        road = RoadInfo.model_construct(id="r0", lanes=[lane_left, lane_right])
+        route = [Vector3(-1.9, float(y), 0.0) for y in np.linspace(-2.0, -82.0, 81)]
+        sub = SubSceneInfo.model_construct(name="简单超车", start_point=Vector3(-1.9, -2.0, 0.0), end_point=Vector3(-1.9, -82.0, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = LeftOvertakeController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -1.9, -2.0, 90.0, 0.0
+        lead_y = -24.0
+        for k in range(420):
+            lead_car = _make_obs(10, ObstacleType.CAR, x=-1.9, y=lead_y, ori_z_deg=90.0, vx=3.07, vy=0.0)
+            msg = _make_msg(x, y, ori_z_deg=ori_z, speed=v, obstacles=[lead_car], end_point=(-1.9, -82.0, 0.0), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            x, y, ori_z, v = _step_metacar_kinematics(x, y, ori_z, v, vc, dt=0.05)
+            lead_y -= 3.07 * 0.05
+            if y <= -80.5:
+                break
+
+        self.assertTrue(ctrl._completed_pass or ctrl.state == OvertakeState.POST_OVERTAKE, "e14 failed to pass slow lead car!")
+        self.assertLess(y, lead_y - 2.0, f"e14 ended behind/beside lead car: ego_y={y:.1f}, lead_y={lead_y:.1f}")
+        self.assertLess(abs(x - (-1.9)), 1.0, f"e14 did not return to right lane: x={x:.2f}")
+
+    def test_slope_parking_unity_wrapped_ori_y_and_high_torque_e16(self) -> None:
+        """Reproduces SlopeParkingController_latest.csv: Unity wrapped ori_y (359.9/345 deg) + high-torque 1st gear."""
+        slope_rad = math.radians(15.0)
+        ys = np.linspace(-2.0, -82.0, 161)
+        zs = np.where(ys < -30.0, (-30.0 - ys) * math.tan(slope_rad), 0.0)
+        route = [Vector3(-1.9, float(y), float(z)) for y, z in zip(ys, zs)]
+        sub = SubSceneInfo.model_construct(name="上下坡驻车", start_point=Vector3(-1.9, -2.0, 0.0), end_point=Vector3(-1.9, -82.0, float(zs[-1])))
+        static = SceneStaticData.model_construct(roads=[], route=route, sub_scenes=[sub], vla_extension=None)
+
+        ctrl = SlopeParkingController()
+        ctrl.on_start(static)
+        x, y, ori_z, v = -1.9, -2.0, 90.0, 0.0
+        parked_car = _make_obs(30, ObstacleType.CAR, x=-1.9, y=-89.4, ori_z_deg=90.0, vx=0.0, vy=0.0)
+        max_abs_a = 0.0
+        hold_frames = 0
+        for k in range(800):
+            on_slope = y < -30.0
+            s_rad = slope_rad if on_slope else 0.0
+            z = max(0.0, (-30.0 - y)) * math.tan(slope_rad) if on_slope else 0.0
+            ori_y = 345.0 if on_slope else 359.9  # Unity [0, 360) wrapping
+            msg = _make_msg(x, y, z=z, ori_z_deg=ori_z, ori_y_deg=ori_y, speed=v, obstacles=[parked_car], end_point=(-1.9, -82.0, float(zs[-1])), used_time=k * 0.05)
+            vc = ctrl.step(msg, [], dt=0.05)
+            if vc.gear == GearMode.PARKING:
+                v, a = 0.0, 0.0
+            else:
+                gain = 24.0 if abs(v) < 4.8 else 7.0
+                a_g = 9.81 * math.sin(s_rad)
+                a_brk = 10.0 * vc.brake
+                a = gain * vc.throttle - a_g - (a_brk if v >= 0.0 else -a_brk)
+                if v <= 0.05 and vc.brake > 0.3 and a_brk > a_g:
+                    v, a = 0.0, 0.0
+                else:
+                    v += a * 0.05
+            y -= v * 0.05
+            max_abs_a = max(max_abs_a, abs(a))
+            if vc.gear == GearMode.PARKING and abs(v) < 0.05:
+                hold_frames += 1
+            if hold_frames >= 105:
+                break
+
+        self.assertGreaterEqual(hold_frames, 100, f"Did not complete 5s hold (hold_frames={hold_frames}, y={y:.2f})")
+        self.assertLessEqual(abs(y - (-82.0)), 0.15, f"Slope stop error {abs(y + 82.0):.3f} m exceeded 0.15 m")
+        self.assertLess(max_abs_a, 4.8, f"High-torque uphill lunge detected: max|a|={max_abs_a:.2f} m/s^2")
+
+    def test_traffic_light_left_right_green_and_cross_road_filter_e18_e19_e20(self) -> None:
+        """Verify circular left/right green recognition, dedicated red arrow obedience, cross-road filtering, and e19/e20."""
+        lane_ns = _make_lane("0", x=-1.9, y_start=50.0, y_end=20.0, width=3.6, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+        road_ns = RoadInfo.model_construct(
+            id="r_ns",
+            begin_pos=Vector2(-1.9, 50.0),
+            end_pos=Vector2(-1.9, 20.0),
+            stop_line=[Vector2(-3.7, 20.0), Vector2(-0.1, 20.0)],
+            lanes=[lane_ns],
+        )
+        road_ew = RoadInfo.model_construct(
+            id="r_ew",
+            begin_pos=Vector2(-30.0, 15.0),
+            end_pos=Vector2(10.0, 15.0),
+            stop_line=[Vector2(0.0, 17.0), Vector2(0.0, 13.0)],
+            lanes=[],
+        )
+        pts_l = [Vector3(-1.9, float(y), 0.0) for y in np.linspace(50.0, 20.0, 31)]
+        for a in np.linspace(math.pi, 1.5 * math.pi, 14)[1:]:
+            pts_l.append(Vector3(10.1 + 12.0 * math.cos(a), 20.0 + 12.0 * math.sin(a), 0.0))
+        pts_l += [Vector3(float(x), 8.0, 0.0) for x in np.linspace(11.0, 35.0, 25)]
+        path_l = build_reference_path(np.array([[p.x, p.y, 0.0] for p in pts_l]), spacing=0.5)
+
+        pts_r = [Vector3(-1.9, float(y), 0.0) for y in np.linspace(50.0, 20.0, 31)]
+        for a in np.linspace(0.0, -0.5 * math.pi, 12)[1:]:
+            pts_r.append(Vector3(-11.9 + 10.0 * math.cos(a), 20.0 + 10.0 * math.sin(a), 0.0))
+        pts_r += [Vector3(float(x), 10.0, 0.0) for x in np.linspace(-13.0, -35.0, 23)]
+        path_r = build_reference_path(np.array([[p.x, p.y, 0.0] for p in pts_r]), spacing=0.5)
+
+        # (a) Circular light on own road (straight=GREEN, left/right=RED rem=0) + cross-street RED light
+        tl_own = TrafficLightInfo.model_construct(
+            id="tl_ns", road_id="r_ns", position=Vector3(-1.9, 20.0, 4.0),
+            left_state=TrafficLightState.RED, left_remaining_time=0.0,
+            straight_state=TrafficLightState.GREEN, straight_remaining_time=12.0,
+            right_state=TrafficLightState.RED, right_remaining_time=0.0,
+        )
+        tl_cross = TrafficLightInfo.model_construct(
+            id="tl_ew", road_id="r_ew", position=Vector3(-1.0, 19.0, 4.0),
+            left_state=TrafficLightState.RED, left_remaining_time=15.0,
+            straight_state=TrafficLightState.RED, straight_remaining_time=15.0,
+            right_state=TrafficLightState.RED, right_remaining_time=15.0,
+        )
+        grp = [TrafficLightGroupInfo.model_construct(traffic_lights=[tl_cross, tl_own])]
+
+        mon_l = TrafficLightMonitor(allow_synced_circular=True)
+        dec_l = mon_l.evaluate(grp, path_l, ego_s=22.0, ego_speed=3.0, roads=[road_ns, road_ew], current_road_id="r_ns", turn_intent="left")
+        self.assertFalse(dec_l.should_stop, f"Left circular GREEN blocked: {dec_l}")
+        self.assertEqual(dec_l.light_state, TrafficLightState.GREEN)
+
+        mon_r = TrafficLightMonitor(allow_synced_circular=True)
+        dec_r = mon_r.evaluate(grp, path_r, ego_s=22.0, ego_speed=3.0, roads=[road_ns, road_ew], current_road_id="r_ns", turn_intent="right")
+        self.assertFalse(dec_r.should_stop, f"Right circular GREEN blocked: {dec_r}")
+        self.assertEqual(dec_r.light_state, TrafficLightState.GREEN)
+
+        # (b) Dedicated independently ticking RED left arrow while straight=GREEN MUST STOP, then GO on GREEN arrow
+        mon_arrow = TrafficLightMonitor(allow_synced_circular=True)
+        for l_rem, s_rem in [(14.0, 20.0), (13.5, 19.5), (13.0, 19.0), (12.5, 18.5)]:
+            tl_arr = TrafficLightInfo.model_construct(
+                id="tl_arr", road_id="r_ns", position=Vector3(-1.9, 20.0, 4.0),
+                left_state=TrafficLightState.RED, left_remaining_time=l_rem,
+                straight_state=TrafficLightState.GREEN, straight_remaining_time=s_rem,
+                right_state=TrafficLightState.GREEN, right_remaining_time=s_rem,
+            )
+            dec_red = mon_arrow.evaluate([TrafficLightGroupInfo.model_construct(traffic_lights=[tl_arr])], path_l, ego_s=22.0, ego_speed=2.0, dt=0.5, roads=[road_ns], current_road_id="r_ns", turn_intent="left")
+        self.assertTrue(dec_red.should_stop, "Dedicated ticking RED left arrow must stop!")
+        tl_arr_g = TrafficLightInfo.model_construct(
+            id="tl_arr", road_id="r_ns", position=Vector3(-1.9, 20.0, 4.0),
+            left_state=TrafficLightState.GREEN, left_remaining_time=12.0,
+            straight_state=TrafficLightState.RED, straight_remaining_time=18.0,
+            right_state=TrafficLightState.RED, right_remaining_time=18.0,
+        )
+        dec_go = mon_arrow.evaluate([TrafficLightGroupInfo.model_construct(traffic_lights=[tl_arr_g])], path_l, ego_s=22.0, ego_speed=0.0, dt=0.5, roads=[road_ns], current_road_id="r_ns", turn_intent="left")
+        self.assertFalse(dec_go.should_stop, "Dedicated GREEN left arrow must proceed!")
+
+        # (c) e19 UnprotectedLeftController with circular GREEN + stationary opposing vehicle does NOT deadlock
+        static_l = SceneStaticData.model_construct(roads=[road_ns, road_ew], route=pts_l, sub_scenes=[SubSceneInfo.model_construct(name="无保护左转", start_point=pts_l[0], end_point=pts_l[-1])], vla_extension=None)
+        ctrl_l = UnprotectedLeftController()
+        ctrl_l.on_start(static_l)
+        x, y, oz, v = -1.9, 32.0, 90.0, 0.0
+        opp_stopped = _make_obs(99, ObstacleType.CAR, x=2.0, y=-5.0, ori_z_deg=270.0, vx=0.0, vy=0.0)
+        for k in range(360):
+            msg = _make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=[opp_stopped], end_point=(35.0, 8.0, 0.0), used_time=k * 0.05, traffic_light_groups=grp)
+            vc = ctrl_l.step(msg, [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if x > 12.0:
+                break
+        self.assertGreater(x, 10.0, f"e19 stalled at left turn green! pos=({x:.1f},{y:.1f}), state={ctrl_l.turn_state}")
+
+        # (d) e20 PedestrianRightController with circular GREEN + stationary sidewalk pedestrian proceeds
+        static_r = SceneStaticData.model_construct(roads=[road_ns, road_ew], route=pts_r, sub_scenes=[SubSceneInfo.model_construct(name="人行道右转", start_point=pts_r[0], end_point=pts_r[-1])], vla_extension=None)
+        ctrl_r = PedestrianRightController()
+        ctrl_r.on_start(static_r)
+        x, y, oz, v = -1.9, 32.0, 90.0, 0.0
+        sidewalk_ped = _make_obs(88, ObstacleType.PEDESTRIAN, x=-5.5, y=19.5, ori_z_deg=0.0, vx=0.0, vy=0.0, length=0.6, width=0.6)
+        for k in range(360):
+            msg = _make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=[sidewalk_ped], end_point=(-35.0, 10.0, 0.0), used_time=k * 0.05, traffic_light_groups=grp)
+            vc = ctrl_r.step(msg, [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if x < -12.0:
+                break
+        self.assertLess(x, -10.0, f"e20 stalled at right turn green! pos=({x:.1f},{y:.1f})")
+
+    def test_vertical_parking_no_yellow_line_no_collision_real_geometry_e21(self) -> None:
+        """Reproduces exact VerticalParkingController_latest.csv geometry: zero double-yellow crossing, zero collision."""
+        wb, hwb = 2.85, 1.425
+        lane = _make_lane("0", x=-2.15, y_start=35.0, y_end=-25.0, width=4.3, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+        road = RoadInfo.model_construct(id="r0", lanes=[lane])
+        route = [Vector3(-2.15, float(y), 0.0) for y in np.linspace(30.0, -15.0, 91)]
+        sub = SubSceneInfo.model_construct(name="垂直车道泊车", start_point=Vector3(-2.16, 30.0, 0.0), end_point=Vector3(-7.80, -0.12, 0.0))
+        static = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[sub], vla_extension=None)
+        neighbors = [
+            _make_obs(1, ObstacleType.CAR, x=-7.80, y=2.60, ori_z_deg=0.0, length=4.6, width=1.9),
+            _make_obs(2, ObstacleType.CAR, x=-7.80, y=-2.80, ori_z_deg=0.0, length=4.6, width=1.9),
+        ]
+        obs_obbs = [OBB2D(o.pos_x, o.pos_y, metacar_ori_z_to_yaw(o.ori_z), o.length, o.width) for o in neighbors]
+
+        for max_steer_deg in (40.0, 35.0):
+            ctrl = VerticalParkingController()
+            ctrl.on_start(static)
+            x, y, oz, v = -2.16, 30.0, 90.0, 0.0
+            max_x_corner = -999.0
+            min_obs_d = 999.0
+            for k in range(850):
+                msg = _make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=neighbors, end_point=(-7.80, -0.12, 0.0), used_time=k * 0.05)
+                vc = ctrl.step(msg, [], dt=0.05)
+                yaw = metacar_ori_z_to_yaw(oz)
+                rx, ry = x - hwb * math.cos(yaw), y - hwb * math.sin(yaw)
+                if vc.gear == GearMode.PARKING:
+                    v = 0.0
+                elif vc.gear == GearMode.REVERSE:
+                    a = -6.0 * vc.throttle + ((8.0 * vc.brake if v < 0.0 else -8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.02 and vc.brake >= 0.35) else (v + a * 0.05)
+                else:
+                    a = 6.0 * vc.throttle + ((-8.0 * vc.brake if v > 0.0 else 8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.03 and vc.brake >= 0.35) else (v + a * 0.05)
+                yn = yaw + (v / wb) * math.tan(-vc.steering * math.radians(max_steer_deg)) * 0.05
+                rxn, ryn = rx + v * math.cos(yaw) * 0.05, ry + v * math.sin(yaw) * 0.05
+                x, y, oz = rxn + hwb * math.cos(yn), ryn + hwb * math.sin(yn), (-math.degrees(yn)) % 360.0
+                if k % 2 == 0:
+                    car = OBB2D(x, y, yn, 4.8, 1.9)
+                    max_x_corner = max(max_x_corner, float(np.max(obb_corners(car)[:, 0])))
+                    for ob in obs_obbs:
+                        if math.hypot(x - ob.cx, y - ob.cy) < 7.0:
+                            min_obs_d = min(min_obs_d, obb_distance(car, ob))
+                if ctrl._parking_active and ctrl.parking.phase == ParkingPhase.DONE:
+                    break
+
+            self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE, f"[{max_steer_deg}deg] Did not complete parking")
+            self.assertLessEqual(math.hypot(x + 7.80, y + 0.12), 0.16, f"[{max_steer_deg}deg] Final pos err too large")
+            self.assertLess(max_x_corner, -0.15, f"[{max_steer_deg}deg] Crossed double yellow x=0! max_x={max_x_corner:.3f}")
+            self.assertGreater(min_obs_d, 0.25, f"[{max_steer_deg}deg] Too close / collided with neighbor! min_d={min_obs_d:.3f}")
+
+    def test_irregular_forward_in_and_parallel_parking_safe_e22_e23(self) -> None:
+        """Verify forward-in angled parking (e23) and tight parallel parking (e22) stay collision- and line-free."""
+        wb, hwb = 2.85, 1.425
+        lane = _make_lane("0", x=-2.15, y_start=35.0, y_end=-25.0, width=4.3, left_type=LineType.MIDDLE_LINE, right_type=LineType.SIDE_LINE)
+        road = RoadInfo.model_construct(id="r0", lanes=[lane])
+        route = [Vector3(-2.15, float(y), 0.0) for y in np.linspace(30.0, -15.0, 91)]
+
+        def _sim_center(ctrl, static, obs_list, ep, max_steer_deg):
+            ctrl.on_start(static)
+            x, y, oz, v = -2.15, 25.0, 90.0, 0.0
+            obs_obbs = [OBB2D(o.pos_x, o.pos_y, metacar_ori_z_to_yaw(o.ori_z), o.length, o.width) for o in obs_list if o.type != ObstacleType.PARKING_SLOT]
+            max_x, min_d = -999.0, 999.0
+            for k in range(850):
+                vc = ctrl.step(_make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=obs_list, end_point=ep, used_time=k * 0.05), [], dt=0.05)
+                yaw = metacar_ori_z_to_yaw(oz)
+                rx, ry = x - hwb * math.cos(yaw), y - hwb * math.sin(yaw)
+                if vc.gear == GearMode.PARKING:
+                    v = 0.0
+                elif vc.gear == GearMode.REVERSE:
+                    a = -6.0 * vc.throttle + ((8.0 * vc.brake if v < 0.0 else -8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.02 and vc.brake >= 0.35) else (v + a * 0.05)
+                else:
+                    a = 6.0 * vc.throttle + ((-8.0 * vc.brake if v > 0.0 else 8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.03 and vc.brake >= 0.35) else (v + a * 0.05)
+                yn = yaw + (v / wb) * math.tan(-vc.steering * math.radians(max_steer_deg)) * 0.05
+                rxn, ryn = rx + v * math.cos(yaw) * 0.05, ry + v * math.sin(yaw) * 0.05
+                x, y, oz = rxn + hwb * math.cos(yn), ryn + hwb * math.sin(yn), (-math.degrees(yn)) % 360.0
+                if k % 2 == 0:
+                    car = OBB2D(x, y, yn, 4.8, 1.9)
+                    max_x = max(max_x, float(np.max(obb_corners(car)[:, 0])))
+                    for ob in obs_obbs:
+                        if math.hypot(x - ob.cx, y - ob.cy) < 7.0:
+                            min_d = min(min_d, obb_distance(car, ob))
+                if ctrl._parking_active and ctrl.parking.phase == ParkingPhase.DONE:
+                    break
+            return x, y, max_x, min_d
+
+        # 1) e23 60-deg forward-angled bay -> automatically selects FORWARD-IN (nose-in)
+        static_i = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[SubSceneInfo.model_construct(name="异形泊车", start_point=Vector3(-2.15, 25.0, 0.0), end_point=Vector3(-7.80, 0.0, 0.0))], vla_extension=None)
+        obs_i = [
+            _make_obs(1, ObstacleType.PARKING_SLOT, x=-7.80, y=0.0, ori_z_deg=330.0, length=5.4, width=2.6),
+            _make_obs(2, ObstacleType.CAR, x=-7.80, y=3.20, ori_z_deg=330.0, length=4.6, width=1.9),
+            _make_obs(3, ObstacleType.CAR, x=-7.80, y=-3.20, ori_z_deg=330.0, length=4.6, width=1.9),
+        ]
+        ctrl_i = IrregularParkingController()
+        xi, yi, max_xi, min_di = _sim_center(ctrl_i, static_i, obs_i, (-7.80, 0.0, 0.0), 35.0)
+        self.assertIsNotNone(ctrl_i.parking.plan)
+        assert ctrl_i.parking.plan is not None
+        self.assertFalse(ctrl_i.parking.plan.entry_reverse, "e23 60-deg forward-angled bay should auto-select forward-in!")
+        self.assertEqual(ctrl_i.parking.phase, ParkingPhase.DONE)
+        self.assertLessEqual(math.hypot(xi + 7.80, yi), 0.22)
+        self.assertLess(max_xi, -0.25)
+        self.assertGreater(min_di, 0.20)
+
+        # 2) e22 tight parallel bay between two parked cars
+        static_p = SceneStaticData.model_construct(roads=[road], route=route, sub_scenes=[SubSceneInfo.model_construct(name="平行泊车", start_point=Vector3(-2.15, 25.0, 0.0), end_point=Vector3(-5.15, 0.0, 0.0))], vla_extension=None)
+        obs_p = [
+            _make_obs(1, ObstacleType.PARKING_SLOT, x=-5.15, y=0.0, ori_z_deg=90.0, length=6.0, width=2.4),
+            _make_obs(2, ObstacleType.CAR, x=-5.15, y=6.0, ori_z_deg=90.0, length=4.6, width=1.9),
+            _make_obs(3, ObstacleType.CAR, x=-5.15, y=-6.0, ori_z_deg=90.0, length=4.6, width=1.9),
+        ]
+        ctrl_p = ParallelParkingController()
+        xp, yp, max_xp, min_dp = _sim_center(ctrl_p, static_p, obs_p, (-5.15, 0.0, 0.0), 40.0)
+        self.assertEqual(ctrl_p.parking.phase, ParkingPhase.DONE)
+        self.assertLessEqual(math.hypot(xp + 5.15, yp), 0.20)
+        self.assertLess(max_xp, -0.25)
+        self.assertGreater(min_dp, 0.05)
+
+    def test_traffic_light_real_metacar_dedicated_arrows_and_no_second_light_stop_e18_e19_e20_e25(self) -> None:
+        """Reproduces exact real MetaCar 4-pole far-side crossroad + dedicated arrow phases for e18/e19/e20/e25.
+
+        Verifies:
+        1. Dedicated left/right red arrows counting down synced with straight GREEN (`1:L=R6/S=G6 -> 1:L=G10/S=R10`
+           and `1:R=R6/S=G6 -> 1:R=G10/S=R10`) MUST STOP before near-side stop line y=+20 (no red-light running!).
+        2. Empty `road.stop_line` + far-side SW pole `(-9.67, -20.14)` still resolves near-side stop line y=+20.
+        3. After crossing the first entry stop line on GREEN, ego NEVER stops under the 2nd (far-side / exit-side)
+           red traffic light (`SE (+20.14, -9.67)`, `NW (-20.23, +9.63)`, or `SW (-9.67, -20.14)`).
+        4. `e25 GreenNoEntryController` stops before y=+20 when an intersection exit car blocks green, then clears.
+        """
+        # Exact 4-corner far-side poles triangulated from live MetaCar logs, with empty road.stop_line!
+        def _make_4pole_group(
+            l1: tuple[TrafficLightState, float],
+            s1: tuple[TrafficLightState, float],
+            r1: tuple[TrafficLightState, float],
+        ) -> list[TrafficLightGroupInfo]:
+            red_long = (TrafficLightState.RED, 16.0)
+            tl1 = TrafficLightInfo.model_construct(
+                id="tl_1", road_id="1", position=Vector3(-9.67, -20.14, 4.5),
+                left_state=l1[0], left_remaining_time=l1[1],
+                straight_state=s1[0], straight_remaining_time=s1[1],
+                right_state=r1[0], right_remaining_time=r1[1],
+            )
+            tl4 = TrafficLightInfo.model_construct(
+                id="tl_4", road_id="4", position=Vector3(9.67, 20.01, 4.5),
+                left_state=l1[0], left_remaining_time=l1[1],
+                straight_state=s1[0], straight_remaining_time=s1[1],
+                right_state=r1[0], right_remaining_time=r1[1],
+            )
+            tl3 = TrafficLightInfo.model_construct(
+                id="tl_3", road_id="3", position=Vector3(20.14, -9.67, 4.5),
+                left_state=red_long[0], left_remaining_time=red_long[1],
+                straight_state=red_long[0], straight_remaining_time=red_long[1],
+                right_state=red_long[0], right_remaining_time=red_long[1],
+            )
+            tl6 = TrafficLightInfo.model_construct(
+                id="tl_6", road_id="6", position=Vector3(-20.23, 9.63, 4.5),
+                left_state=red_long[0], left_remaining_time=red_long[1],
+                straight_state=red_long[0], straight_remaining_time=red_long[1],
+                right_state=red_long[0], right_remaining_time=red_long[1],
+            )
+            # Also verify 4 SEPARATE TrafficLightGroupInfo objects (1 light per group) works identically!
+            return [
+                TrafficLightGroupInfo.model_construct(id="g1", traffic_lights=[tl1]),
+                TrafficLightGroupInfo.model_construct(id="g4", traffic_lights=[tl4]),
+                TrafficLightGroupInfo.model_construct(id="g3", traffic_lights=[tl3]),
+                TrafficLightGroupInfo.model_construct(id="g6", traffic_lights=[tl6]),
+            ]
+
+        # Approach road "1" ends at y=+20 with empty stop_line (also test with empty roads=[])
+        road_1 = RoadInfo.model_construct(
+            id="1",
+            begin_pos=Vector2(-2.0, 50.0),
+            end_pos=Vector2(-2.0, 20.0),
+            stop_line=[],
+            lanes=[_make_lane("0", x=-1.86, y_start=50.0, y_end=20.0, width=3.6, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE)],
+        )
+
+        # (a) e19 UnprotectedLeft: 1:L=R6/S=G6 -> 1:L=G10/S=R10, turning Eastbound toward SE exit pole (+20.14, -9.67)
+        pts_l = [Vector3(-1.86, float(y), 0.0) for y in np.linspace(45.0, 20.0, 26)]
+        for a in np.linspace(math.pi, 1.5 * math.pi, 22)[1:]:
+            pts_l.append(Vector3(19.99 + 21.85 * math.cos(a), 20.0 + 21.85 * math.sin(a), 0.0))
+        pts_l += [Vector3(float(x), -1.85, 0.0) for x in np.linspace(20.5, 40.0, 20)]
+        static_l = SceneStaticData.model_construct(
+            roads=[road_1],
+            route=pts_l,
+            sub_scenes=[SubSceneInfo.model_construct(name="无保护左转", start_point=pts_l[0], end_point=pts_l[-1])],
+            vla_extension=None,
+        )
+        ctrl_l = UnprotectedLeftController()
+        ctrl_l.on_start(static_l)
+        x, y, oz, v = -1.86, 40.0, 90.0, 0.0
+        min_y_during_red_l = 999.0
+        for k in range(420):
+            t = k * 0.05
+            if t < 5.9:
+                rem = max(0.0, 5.9 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, rem), (TrafficLightState.GREEN, rem), (TrafficLightState.RED, rem + 10.0))
+            else:
+                rem = max(0.0, 15.9 - t)
+                grp = _make_4pole_group((TrafficLightState.GREEN, rem), (TrafficLightState.RED, rem), (TrafficLightState.RED, rem + 10.0))
+            vc = ctrl_l.step(_make_msg(x, y, ori_z_deg=oz, speed=v, end_point=(40.0, -1.85, 0.0), used_time=t, traffic_light_groups=grp), [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if t < 5.85:
+                min_y_during_red_l = min(min_y_during_red_l, y)
+            if x > 32.0:
+                break
+        self.assertGreater(min_y_during_red_l, 20.0, f"e19 ran red left arrow! min_y={min_y_during_red_l:.2f} <= 20.0")
+        self.assertGreater(x, 28.0, f"e19 stopped under 2nd (SE) red light! final pos=({x:.2f},{y:.2f})")
+
+        # (b) e20 PedestrianRight: 1:R=R6/S=G6 -> 1:R=G10/S=R10, turning Westbound toward NW exit pole (-20.23, +9.63)
+        pts_r = [Vector3(-5.6, float(y), 0.0) for y in np.linspace(45.0, 20.0, 26)]
+        for a in np.linspace(0.0, -0.5 * math.pi, 16)[1:]:
+            pts_r.append(Vector3(-19.1 + 13.5 * math.cos(a), 20.0 + 13.5 * math.sin(a), 0.0))
+        pts_r += [Vector3(float(x), 6.5, 0.0) for x in np.linspace(-19.6, -40.0, 22)]
+        static_r = SceneStaticData.model_construct(
+            roads=[],  # Test pure multi-pole mirror fallback even with empty roads!
+            route=pts_r,
+            sub_scenes=[SubSceneInfo.model_construct(name="人行道右转", start_point=pts_r[0], end_point=pts_r[-1])],
+            vla_extension=None,
+        )
+        ctrl_r = PedestrianRightController()
+        ctrl_r.on_start(static_r)
+        x, y, oz, v = -5.6, 40.0, 90.0, 0.0
+        min_y_during_red_r = 999.0
+        for k in range(420):
+            t = k * 0.05
+            if t < 5.7:
+                rem = max(0.0, 5.7 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, rem + 10.0), (TrafficLightState.GREEN, rem), (TrafficLightState.RED, rem))
+            else:
+                rem = max(0.0, 15.7 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, rem + 10.0), (TrafficLightState.RED, rem), (TrafficLightState.GREEN, rem))
+            vc = ctrl_r.step(_make_msg(x, y, ori_z_deg=oz, speed=v, end_point=(-40.0, 6.5, 0.0), used_time=t, traffic_light_groups=grp), [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if t < 5.65:
+                min_y_during_red_r = min(min_y_during_red_r, y)
+            if x < -32.0:
+                break
+        self.assertGreater(min_y_during_red_r, 20.0, f"e20 ran red right arrow! min_y={min_y_during_red_r:.2f} <= 20.0")
+        self.assertLess(x, -28.0, f"e20 stopped under 2nd (NW) red light! final pos=({x:.2f},{y:.2f})")
+
+        # (c) e18 Crossroad straight: red 0..5.9s -> green 5.9..10.5s -> red 10.5s+ while crossing intersection
+        pts_s = [Vector3(-5.59, float(y), 0.0) for y in np.linspace(45.0, -40.0, 86)]
+        static_s = SceneStaticData.model_construct(
+            roads=[],  # Verify multi-pole near-side stop line without road.stop_line
+            route=pts_s,
+            sub_scenes=[SubSceneInfo.model_construct(name="十字路口通行", start_point=pts_s[0], end_point=pts_s[-1])],
+            vla_extension=None,
+        )
+        ctrl_s = CrossroadController()
+        ctrl_s.on_start(static_s)
+        x, y, oz, v = -5.59, 40.0, 90.0, 0.0
+        min_y_during_red_s = 999.0
+        for k in range(420):
+            t = k * 0.05
+            if t < 5.9:
+                rem = max(0.0, 5.9 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, rem + 10.0), (TrafficLightState.RED, rem), (TrafficLightState.RED, rem + 10.0))
+            elif t < 10.5:
+                rem = max(0.0, 10.5 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, rem + 10.0), (TrafficLightState.GREEN, rem), (TrafficLightState.RED, rem + 10.0))
+            else:
+                grp = _make_4pole_group((TrafficLightState.RED, 16.0), (TrafficLightState.RED, 10.0), (TrafficLightState.RED, 16.0))
+            # Pass a short msg.trajectory snippet to ensure e18 does not clobber static_data.route!
+            short_traj = [Vector3(-5.59, float(yy), 0.0) for yy in np.linspace(y, y - 18.0, 10)]
+            msg = _make_msg(x, y, ori_z_deg=oz, speed=v, end_point=(-5.59, -40.0, 0.0), used_time=t, traffic_light_groups=grp)
+            msg.trajectory = short_traj
+            vc = ctrl_s.step(msg, [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if t < 5.85:
+                min_y_during_red_s = min(min_y_during_red_s, y)
+            if y < -32.0:
+                break
+        self.assertGreater(min_y_during_red_s, 20.0, f"e18 ran red light! min_y={min_y_during_red_s:.2f} <= 20.0")
+        self.assertLess(y, -28.0, f"e18 stopped under far-side SW pole after entering on green! y={y:.2f}")
+
+        # (d) e25 GreenNoEntry: green 0..6s WITH stopped exit car at y=-18, red 6..9s, clear green 9s+
+        ctrl_g = GreenNoEntryController()
+        ctrl_g.on_start(static_s)
+        x, y, oz, v = -5.59, 40.0, 90.0, 0.0
+        min_y_while_blocked = 999.0
+        for k in range(520):
+            t = k * 0.05
+            if t < 6.0:
+                rem = max(0.0, 6.0 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, 16.0), (TrafficLightState.GREEN, rem), (TrafficLightState.RED, 16.0))
+                obs_list = [_make_obs(50, ObstacleType.CAR, x=-5.59, y=-18.0, ori_z_deg=90.0, vx=0.0, vy=0.0)]
+            elif t < 9.0:
+                rem = max(0.0, 9.0 - t)
+                grp = _make_4pole_group((TrafficLightState.RED, 16.0), (TrafficLightState.RED, rem), (TrafficLightState.RED, 16.0))
+                obs_list = []
+            else:
+                grp = _make_4pole_group((TrafficLightState.RED, 16.0), (TrafficLightState.GREEN, 10.0), (TrafficLightState.RED, 16.0))
+                obs_list = []
+            vc = ctrl_g.step(_make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=obs_list, end_point=(-5.59, -40.0, 0.0), used_time=t, traffic_light_groups=grp), [], dt=0.05)
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if t < 8.95:
+                min_y_while_blocked = min(min_y_while_blocked, y)
+            if y < -32.0:
+                break
+        self.assertGreater(min_y_while_blocked, 20.0, f"e25 entered blocked/red intersection! min_y={min_y_while_blocked:.2f}")
+        self.assertLess(y, -28.0, f"e25 stalled at far-side light after clearing! y={y:.2f}")
+
+    def test_irregular_parking_no_curb_climb_all_angles_real_geometry_e23(self) -> None:
+        """Reproduces IrregularParkingController_latest.csv: zero curb/step climbing across all bay angles."""
+        lane_in = _make_lane("0", x=-2.16, y_start=35.0, y_end=-25.0, width=4.32, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE)
+        lane_out = _make_lane("1", x=-6.35, y_start=35.0, y_end=-25.0, width=4.20, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE)
+        road = RoadInfo.model_construct(id="r0", lanes=[lane_in, lane_out])
+
+        # 1) Planning check across ALL 72 bay angles (0..355 deg step 5, including near-parallel 85/90/265/270!)
+        planner = ParkingPlanner()
+        for oz in range(0, 360, 5):
+            slot = ParkingSlot(
+                center_x=-8.48,
+                center_y=-2.04,
+                yaw_rad=metacar_ori_z_to_yaw(float(oz)),
+                length=5.4,
+                width=2.6,
+                parking_type=ParkingType.IRREGULAR,
+            )
+            plan = planner.plan(-6.64, 25.77, metacar_ori_z_to_yaw(93.98), slot, roads=[road], obstacles=[])
+            sx, _, syaw = plan.staging_point
+            app_min_x = float(np.min(plan.approach_path.points[:, 0]))
+            app_max_x = float(np.max(plan.approach_path.points[:, 0]))
+            self.assertGreaterEqual(sx, -7.60, f"oz={oz}: staging climbed curb! sx={sx:.2f}")
+            self.assertLessEqual(sx, -0.95, f"oz={oz}: staging crossed double yellow! sx={sx:.2f}")
+            self.assertGreaterEqual(app_min_x, -7.65, f"oz={oz}: approach climbed curb! min_x={app_min_x:.2f}")
+            self.assertLessEqual(app_max_x, -0.80, f"oz={oz}: approach crossed yellow! max_x={app_max_x:.2f}")
+            self.assertLess(abs(angle_diff(syaw, -math.pi * 0.5)), math.radians(12.0), f"oz={oz}: bad stage_yaw={math.degrees(syaw):.1f}")
+
+        # 2) Full closed-loop e23 simulation for BOTH reverse-angled (oz=30) and forward-angled (oz=330) bays
+        #    with a route bending straight toward the off-road slot center (exact MetaCar quirk!)
+        wb, hwb = 2.85, 1.425
+        slanted_route = [
+            Vector3(float(x), float(y), 0.0)
+            for x, y in zip(np.linspace(-6.35, -8.48, 65), np.linspace(30.0, -2.04, 65))
+        ]
+        for oz, expect_rev in ((30.0, True), (330.0, False)):
+            static = SceneStaticData.model_construct(
+                roads=[road],
+                route=slanted_route,
+                sub_scenes=[SubSceneInfo.model_construct(name="异形车道泊车", start_point=Vector3(-6.35, 30.0, 0.0), end_point=Vector3(-8.48, -2.04, 0.0))],
+                vla_extension=None,
+            )
+            slot_obs = _make_obs(1, ObstacleType.PARKING_SLOT, x=-8.48, y=-2.04, ori_z_deg=oz, length=5.4, width=2.6)
+            ctrl = IrregularParkingController()
+            ctrl.on_start(static)
+            x, y, ego_oz, v = -6.35, 30.0, 90.0, 0.0
+            min_x_approach = 999.0
+            max_x_corner = -999.0
+            for k in range(950):
+                vc = ctrl.step(
+                    _make_msg(x, y, ori_z_deg=ego_oz, speed=v, obstacles=[slot_obs], end_point=(-8.48, -2.04, 0.0), used_time=k * 0.05),
+                    [],
+                    dt=0.05,
+                )
+                yaw = metacar_ori_z_to_yaw(ego_oz)
+                rx, ry = x - hwb * math.cos(yaw), y - hwb * math.sin(yaw)
+                if vc.gear == GearMode.PARKING:
+                    v = 0.0
+                elif vc.gear == GearMode.REVERSE:
+                    a = -6.0 * vc.throttle + ((8.0 * vc.brake if v < 0.0 else -8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.02 and vc.brake >= 0.35) else (v + a * 0.05)
+                else:
+                    a = 6.0 * vc.throttle + ((-8.0 * vc.brake if v > 0.0 else 8.0 * vc.brake) if abs(v) > 1e-3 else 0.0)
+                    v = 0.0 if (abs(v) <= 0.03 and vc.brake >= 0.35) else (v + a * 0.05)
+                yn = yaw + (v / wb) * math.tan(-vc.steering * math.radians(35.0)) * 0.05
+                rxn, ryn = rx + v * math.cos(yaw) * 0.05, ry + v * math.sin(yaw) * 0.05
+                x, y, ego_oz = rxn + hwb * math.cos(yn), ryn + hwb * math.sin(yn), (-math.degrees(yn)) % 360.0
+                if (not ctrl._parking_active) or (ctrl.parking.phase == ParkingPhase.APPROACH):
+                    min_x_approach = min(min_x_approach, x)
+                if k % 2 == 0:
+                    car = OBB2D(x, y, yn, 4.8, 1.9)
+                    max_x_corner = max(max_x_corner, float(np.max(obb_corners(car)[:, 0])))
+                if ctrl._parking_active and ctrl.parking.phase == ParkingPhase.DONE:
+                    break
+
+            self.assertIsNotNone(ctrl.parking.plan)
+            assert ctrl.parking.plan is not None
+            self.assertEqual(ctrl.parking.plan.entry_reverse, expect_rev, f"oz={oz}: unexpected entry_reverse")
+            self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE, f"oz={oz}: did not finish parking (pos=({x:.2f},{y:.2f}))")
+            self.assertGreater(min_x_approach, -7.85, f"oz={oz}: drove onto curb during approach! min_x={min_x_approach:.2f}")
+            self.assertLess(max_x_corner, -0.10, f"oz={oz}: crossed double yellow x=0! max_x={max_x_corner:.2f}")
+            self.assertLessEqual(math.hypot(x + 8.48, y + 2.04), 0.22, f"oz={oz}: final pos error too large")
+
+    def test_longitudinal_accel_guard_zero_cut_and_metacar_smoothness(self) -> None:
+        """Verify instant zero-cut on accel guard trigger and |a| <= 5.0 m/s^2 on lagged high-torque MetaCar plant."""
+        # 1) Regression check for th_cut / br_cut zero-cut bug (previously decayed 1.0->0.8->0.6->0.4->0.2)
+        cfg = CoreConfig()
+        lon = LongitudinalController(cfg.vehicle, cfg.longitudinal)
+        lon._prev_throttle = 1.0
+        lon._accel_throttle_cmd = 1.0
+        lon._prev_speed = 4.80
+        lon._speed_history.append((0.0, 4.80))
+        lon._speed_history.append((0.033, 4.80))
+        lon._sim_time = 0.033
+        # Sudden +9.0 m/s^2 upshift surge must snap throttle to 0.0 IMMEDIATELY on this single frame!
+        out_th = lon.compute(ego_speed=5.10, dt=0.033, speed_limit_mps=16.0)
+        self.assertEqual(out_th.throttle, 0.0, f"th_cut failed to snap to 0.0! got {out_th.throttle:.3f}")
+
+        lon.reset()
+        lon._prev_brake = 0.30
+        lon._prev_speed = 6.00
+        lon._speed_history.append((0.0, 6.00))
+        lon._speed_history.append((0.033, 6.00))
+        lon._sim_time = 0.033
+        # Sudden -6.0 m/s^2 brake spike must snap brake to 0.0 IMMEDIATELY on this single frame!
+        out_br = lon.compute(ego_speed=5.80, dt=0.033, speed_limit_mps=3.0, stop_distance=15.0)
+        self.assertEqual(out_br.brake, 0.0, f"br_cut failed to snap to 0.0! got {out_br.brake:.3f}")
+
+        # 2) Lagged high-torque MetaCar plant (3-frame lag, 380/220/115 1st-gear gain, 36 m/s^2 hydraulic brakes)
+        lon.reset()
+        dt = 1.0 / 30.0
+        x, v = 0.0, 0.0
+        th_q = [0.0, 0.0, 0.0]
+        br_q = [0.0, 0.0, 0.0]
+        max_abs_a = 0.0
+        hold_done = False
+        target_x = 40.0
+        for f in range(900):
+            out = lon.compute(ego_speed=v, dt=dt, speed_limit_mps=4.6, stop_distance=max(0.0, target_x - x))
+            th_q.append(out.throttle)
+            br_q.append(out.brake)
+            eff_th = th_q.pop(0)
+            eff_br = br_q.pop(0)
+            if f < 10:
+                a = 0.0
+            elif out.gear == GearMode.PARKING:
+                a = -v / dt if abs(v) < 0.3 else -3.0
+                v = 0.0
+            else:
+                g1 = 380.0 if v < 0.8 else (220.0 if v < 2.0 else 115.0)
+                a_drv = g1 * eff_th
+                a_brk = (36.0 * eff_br) if v > 0.02 else 0.0
+                drag = (0.25 + 0.005 * v * v) if v > 0.05 else 0.0
+                v_next = max(0.0, v + (a_drv - a_brk - drag) * dt)
+                a = (v_next - v) / dt
+                v = v_next
+                x += v * dt
+            max_abs_a = max(max_abs_a, abs(a))
+            if out.hold_complete:
+                hold_done = True
+                break
+
+        self.assertTrue(hold_done, "Failed to complete 5s hold on lagged MetaCar plant")
+        self.assertLessEqual(abs(target_x - x), 0.15, f"MetaCar lagged stop err {abs(target_x - x):.3f} m > 0.15 m")
+        self.assertLess(max_abs_a, 4.8, f"MetaCar lagged peak |a| {max_abs_a:.2f} m/s^2 exceeded 4.8 m/s^2")
+
+
+if __name__ == "__main__":
+    unittest.main()

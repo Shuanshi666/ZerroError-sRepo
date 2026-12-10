@@ -1,0 +1,30 @@
+{
+  "task": "vehicle_type",
+  "model_file": "vehicle_type_model.xml",
+  "model_type": "opencv_xml_mlp_v1",
+  "classes": [
+    "tricycle",
+    "sedan",
+    "suv",
+    "truck",
+    "bus"
+  ],
+  "train_accuracy": 1.0,
+  "val_accuracy": 0.9967,
+  "per_class_val_accuracy": {
+    "tricycle": 1.0,
+    "sedan": 1.0,
+    "suv": 0.9833,
+    "truck": 1.0,
+    "bus": 1.0
+  },
+  "n_train": 1200,
+  "n_val": 300,
+  "n_real_samples": 0,
+  "input_dim": 568,
+  "hidden_dim": 96,
+  "model_size_kb": 845.38,
+  "avg_inference_ms": 1.289,
+  "train_elapsed_s": 7.03,
+  "seed": 42
+}
