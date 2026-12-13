@@ -60,7 +60,7 @@ def build_config() -> CoreConfig:
             accel_guard_start=2.2,
             accel_guard_hard=3.2,
             comfort_decel=1.8,
-            max_lat_accel=1.7,
+            max_lat_accel=2.2,
         ),
     )
 
@@ -76,7 +76,7 @@ class ContinuousTurnController(BaseSceneController):
 
     def on_start(self, static_data: SceneStaticData) -> None:
         super().on_start(static_data)
-        self.ref_path = extract_reference_path(static_data=static_data, spacing=0.4, smooth_window=3)
+        self.ref_path = extract_reference_path(static_data=static_data, spacing=0.4, smooth_window=7, smooth_passes=2)
         self.lat_ctrl.reset()
         self.lon_ctrl.reset()
 
@@ -86,7 +86,8 @@ class ContinuousTurnController(BaseSceneController):
                 msg=msg,
                 static_data=self.static_data,
                 spacing=0.4,
-                smooth_window=3,
+                smooth_window=7,
+                smooth_passes=2,
             )
         return self.ref_path
 
@@ -139,6 +140,7 @@ class ContinuousTurnController(BaseSceneController):
             lead_distance=lead_dist,
             lead_speed=lead_speed,
             slope_rad=slope_rad,
+            steering_cmd=lat_out.steering,
         )
 
         return VehicleControl(

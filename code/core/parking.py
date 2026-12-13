@@ -29,7 +29,7 @@ from .geometry import (
     wrap_angle,
 )
 from .lateral_controller import LateralController
-from .longitudinal_controller import LongitudinalController
+from .longitudinal_controller import LongitudinalController, LongitudinalState
 from .path_utils import ReferencePath, build_reference_path
 
 logger = logging.getLogger(__name__)
@@ -1306,6 +1306,7 @@ class ParkingController:
         ego_z: float = 0.0,
         roads: Sequence[RoadInfo] | None = None,
         obstacles: Sequence[ObstacleInfo] | None = None,
+        approach_lon: LongitudinalController | None = None,
     ) -> ParkingPlan:
         """Initialize a new collision-aware parking maneuver."""
         self.slot = slot
@@ -1322,6 +1323,8 @@ class ParkingController:
         self._pullup_mode = False
         self.lat.reset()
         self.lon.reset()
+        if approach_lon is not None:
+            self.lon.copy_plant_identification_from(approach_lon)
         logger.info(
             "Parking plan [%s, %s]: stage=(%.2f,%.2f,%.1f deg) goal=(%.2f,%.2f,%.1f deg) "
             "obs_clr=%.2fm border_clr=%.2fm",
@@ -1479,12 +1482,20 @@ class ParkingController:
                 self.phase = ParkingPhase.REVERSE_ARC
                 self.lat.reset(keep_calibration=True)
                 if is_rev:
+                    prev_ht = self.lon._high_torque_1st_gear
+                    prev_hb = self.lon._high_gain_brake
+                    prev_tc = self.lon._tc_1st_gain_scale
+                    prev_abs = self.lon._abs_brake_ceiling
                     self.lon.reset()
+                    self.lon._high_torque_1st_gear = prev_ht
+                    self.lon._high_gain_brake = prev_hb
+                    self.lon._tc_1st_gain_scale = prev_tc
+                    self.lon._abs_brake_ceiling = prev_abs
             return VehicleControl(
                 throttle=lon_out.throttle,
                 brake=lon_out.brake,
                 steering=lat_out.steering,
-                gear=GearMode.DRIVE,
+                gear=lon_out.gear if lon_out.gear == GearMode.PARKING else GearMode.DRIVE,
                 right_blinker_on=(self.slot.entry_side > 0),
                 left_blinker_on=(self.slot.entry_side < 0),
             )
@@ -1543,12 +1554,20 @@ class ParkingController:
                 if needs_stop_at_arc_end:
                     self._pullup_mode = True
                     self.lat.reset(keep_calibration=True)
+                    prev_ht = self.lon._high_torque_1st_gear
+                    prev_hb = self.lon._high_gain_brake
+                    prev_tc = self.lon._tc_1st_gain_scale
+                    prev_abs = self.lon._abs_brake_ceiling
                     self.lon.reset()
+                    self.lon._high_torque_1st_gear = prev_ht
+                    self.lon._high_gain_brake = prev_hb
+                    self.lon._tc_1st_gain_scale = prev_tc
+                    self.lon._abs_brake_ceiling = prev_abs
             return VehicleControl(
                 throttle=lon_out.throttle,
                 brake=lon_out.brake,
                 steering=lat_out.steering,
-                gear=GearMode.REVERSE if is_rev else GearMode.DRIVE,
+                gear=lon_out.gear if lon_out.gear == GearMode.PARKING else (GearMode.REVERSE if is_rev else GearMode.DRIVE),
                 hazard_lights_on=is_rev,
                 right_blinker_on=(not is_rev and self.slot.entry_side > 0),
                 left_blinker_on=(not is_rev and self.slot.entry_side < 0),
@@ -1565,7 +1584,15 @@ class ParkingController:
             if is_rev and not self._pullup_mode and ex_goal < -(self.cfg.position_tol + 0.10) and abs(speed) <= 0.15:
                 self._pullup_mode = True
                 self.lat.reset(keep_calibration=True)
+                prev_ht = self.lon._high_torque_1st_gear
+                prev_hb = self.lon._high_gain_brake
+                prev_tc = self.lon._tc_1st_gain_scale
+                prev_abs = self.lon._abs_brake_ceiling
                 self.lon.reset()
+                self.lon._high_torque_1st_gear = prev_ht
+                self.lon._high_gain_brake = prev_hb
+                self.lon._tc_1st_gain_scale = prev_tc
+                self.lon._abs_brake_ceiling = prev_abs
 
             if is_rev and self._pullup_mode:
                 step_reverse = False
@@ -1575,9 +1602,12 @@ class ParkingController:
             elif is_rev:
                 step_reverse = True
                 track_path = guide
-                # Apply slight braking lead in reverse (REVERSE mode has gentler deceleration than PRECISION_STOP)
-                stop_d_str = max(0.0, ex_goal - 0.12) if ex_goal >= 0.04 else 0.0
-                overshot = ex_goal <= 0.04 and abs(ex_goal) <= 0.25 and dist_goal <= 0.65
+                # High-gain MetaCar hydraulic brakes stop crisply (0.04 m lead keeps ex inside
+                # position_tol=0.15 m without deadlocking at 0.17..0.22 m); lower-gain plants
+                # keep the original 0.12 m lead so reverse flare lands dead-center on ex=0.
+                rev_lead = 0.04 if (self.lon._high_gain_brake or self.lon._high_torque_1st_gear) else 0.12
+                stop_d_str = max(0.0, ex_goal - rev_lead) if ex_goal >= rev_lead else 0.0
+                overshot = ex_goal <= rev_lead and abs(ex_goal) <= 0.25 and dist_goal <= 0.65
             else:
                 step_reverse = False
                 track_path = guide
@@ -1595,7 +1625,10 @@ class ParkingController:
             d_now, d_close = self._obstacle_clearance_pair(
                 ego_x, ego_y, ego_yaw_rad, obstacles, reverse=step_reverse, lookahead_m=0.35, steering=lat_out.steering
             )
-            blocked = d_now < 0.10 or d_close < 0.16
+            # Only block on an obstacle we are closing in on (d_close < 0.16), near-scraping during
+            # a turn (d_now < 0.10 and d_close < 0.35), or already contacting (d_now < 0.03) — never
+            # freeze forward pull-up away from a close rear bumper when ahead clearance is wide open!
+            blocked = (d_now < 0.03) or (d_now < 0.10 and d_close < 0.35) or (d_close < 0.16)
             if blocked:
                 stop_d_str = 0.0
             fwd_margin = self.core_cfg.vehicle.default_cruise_margin_mps
@@ -1612,9 +1645,16 @@ class ParkingController:
                 slope_rad=self.slot.slope_rad,
                 reverse=step_reverse,
             )
+            in_slot_hold = (
+                lon_out.state == LongitudinalState.HOLD
+                and abs(ex_goal) <= self.cfg.position_tol + 0.08
+                and dist_goal <= 0.45
+                and yaw_err <= math.radians(max(self.cfg.heading_tol_deg * 2.5, 10.0))
+            )
             reached_slot = (
                 (abs(ex_goal) <= self.cfg.position_tol and dist_goal <= 0.45 and yaw_err <= math.radians(max(self.cfg.heading_tol_deg * 2.5, 10.0)))
                 or overshot
+                or in_slot_hold
                 or (blocked and dist_goal <= 0.85)
             )
             if reached_slot and abs(speed) <= 0.15:
@@ -1623,7 +1663,7 @@ class ParkingController:
                 throttle=lon_out.throttle,
                 brake=lon_out.brake,
                 steering=lat_out.steering,
-                gear=GearMode.REVERSE if step_reverse else GearMode.DRIVE,
+                gear=lon_out.gear if lon_out.gear == GearMode.PARKING else (GearMode.REVERSE if step_reverse else GearMode.DRIVE),
                 hazard_lights_on=step_reverse,
             )
 

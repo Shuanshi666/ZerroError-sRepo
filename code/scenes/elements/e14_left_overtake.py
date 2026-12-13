@@ -26,6 +26,7 @@ from core import (
     ReferencePath,
     SingleVehicleRunner,
     check_adjacent_lane_gap,
+    clamp,
     deg_to_rad,
     metacar_ori_z_to_yaw,
     extract_reference_path,
@@ -52,7 +53,7 @@ def _build_left_overtake_config() -> CoreConfig:
     cfg.vehicle.max_speed_mps = 60.0 / 3.6
     cfg.lateral.pure_pursuit_weight = 0.55
     cfg.lateral.lane_border_margin = 0.30
-    cfg.longitudinal.max_lat_accel = 2.0
+    cfg.longitudinal.max_lat_accel = 2.4
     cfg.perception.lane_change_front_gap = 6.5
     cfg.perception.lane_change_rear_gap = 7.5
     cfg.perception.lane_change_ttc_min = 2.0
@@ -74,6 +75,8 @@ class LeftOvertakeController(BaseSceneController):
         self._target_obs_id: int | None = None
         self._lane_width: float = 3.5
         self._lc_end_s: float = 0.0
+        self._active_s_ret: float = 16.0
+        self._nearly_passed: bool = False
         self._active_speed_limit: float | None = None
         self._completed_pass: bool = False
 
@@ -87,6 +90,8 @@ class LeftOvertakeController(BaseSceneController):
         self._target_obs_id = None
         self._lane_width = 3.5
         self._lc_end_s = 0.0
+        self._active_s_ret = 16.0
+        self._nearly_passed = False
         self._active_speed_limit = None
         self._completed_pass = False
 
@@ -143,8 +148,8 @@ class LeftOvertakeController(BaseSceneController):
         # State machine transitions
         if self.state == OvertakeState.CRUISE_FOLLOW:
             min_rem_for_overtake = 14.0 if (lead_base is not None and lead_base.lead_speed < 0.8) else 18.0
-            trigger_gap = max(16.0, min(26.0, 2.0 * max(speed, 0.0) + 10.0))
-            ready_to_initiate = speed >= 1.0 or (lead_base is not None and lead_base.gap < 14.0)
+            trigger_gap = max(29.0, min(36.0, 2.8 * max(speed, 0.0) + 18.0))
+            ready_to_initiate = speed >= 0.7 or (lead_base is not None and lead_base.gap < 14.0)
             if (
                 lead_base is not None
                 and ready_to_initiate
@@ -166,7 +171,10 @@ class LeftOvertakeController(BaseSceneController):
                     cfg=self.config.perception,
                 )
                 if left_ok and left_gap.is_safe:
-                    s_trans = max(10.0, min(22.0, max(speed, 4.5) * 2.0, max(10.0, 0.40 * rem_route)))
+                    # Prefer a smooth 22 m quintic lane change whenever gap & route permit so curvature
+                    # stays low (~0.045 rad/m) and never stalls MetaCar's 1st->2nd gear upshift at 4.8 m/s.
+                    desired_s_trans = max(speed * 2.6, min(22.0, 0.80 * lead_base.gap))
+                    s_trans = max(12.0, min(22.0, desired_s_trans, max(12.0, 0.42 * rem_route)))
                     self.active_path = generate_lateral_offset_path(
                         base_path=self.base_path,
                         s_start=ego_base_s,
@@ -197,17 +205,22 @@ class LeftOvertakeController(BaseSceneController):
 
         elif self.state == OvertakeState.PASSING:
             passed_target = True
+            self._nearly_passed = True
             for po in projected_base:
                 if not (po.is_vehicle or po.is_static_hazard):
                     continue
                 if abs(po.d) <= 0.55 * self._lane_width:
                     # Still alongside or behind a vehicle in original lane
-                    clear_rear = 0.5 * (self.config.vehicle.length + max(po.obstacle.length, 4.5)) + 2.8
+                    clear_rear = 0.5 * (self.config.vehicle.length + max(po.obstacle.length, 4.5)) + 1.5
                     if po.rel_s > -clear_rear and po.rel_s < 12.0:
                         passed_target = False
+                        if po.rel_s > -0.5:
+                            self._nearly_passed = False
                         break
                     if self._target_obs_id is not None and po.obstacle.id == self._target_obs_id and po.rel_s > -clear_rear:
                         passed_target = False
+                        if po.rel_s > -0.5:
+                            self._nearly_passed = False
                         break
 
             right_ok = (
@@ -250,7 +263,7 @@ class LeftOvertakeController(BaseSceneController):
                 or (
                     passed_target
                     and right_gap.front_gap >= 5.0
-                    and right_gap.rear_gap >= 3.0
+                    and right_gap.rear_gap >= 2.2
                     and right_gap.min_ttc >= 1.6
                 )
             )
@@ -261,7 +274,12 @@ class LeftOvertakeController(BaseSceneController):
                 or (not passed_target and rem_route < 11.0 and right_gap.front_gap > 4.5 and right_gap.rear_gap > 2.5)
             )
             if (passed_target and right_ok and return_safe) or (urgent_return and right_ok):
-                s_ret = max(9.0, min(20.0, max(speed, 4.5) * 1.8, max(8.0, 0.70 * rem_route)))
+                # Size return length so the lane return finishes cleanly BEFORE the endpoint (leaving
+                # straight settling room when rem_route permits, and never extending past the endpoint!).
+                if rem_route >= 14.0:
+                    s_ret = max(10.0, min(16.0, max(speed, 4.5) * 1.45, 0.72 * rem_route))
+                else:
+                    s_ret = max(8.0, min(11.0, 0.78 * rem_route))
                 self.active_path = generate_lateral_offset_path(
                     base_path=self.base_path,
                     s_start=ego_base_s,
@@ -273,6 +291,7 @@ class LeftOvertakeController(BaseSceneController):
                     lane_match=None,
                 )
                 self._lc_end_s = ego_base_s + s_ret
+                self._active_s_ret = s_ret
                 self._completed_pass = passed_target
                 self.lat_ctrl.reset(keep_calibration=True)
                 self.state = OvertakeState.RETURN_RIGHT
@@ -326,14 +345,36 @@ class LeftOvertakeController(BaseSceneController):
             lateral_margin=lead_lat_margin,
         )
 
+        # Manage overtaking & return cornering speed:
+        # - While still catching/passing the slower car (_nearly_passed=False), keep brisk overtaking
+        #   speed (up to 13.2 m/s) so we clear it early with generous remaining distance for RETURN_RIGHT!
+        # - Once our rear bumper is nearly past the overtaken car (_nearly_passed=True) and during
+        #   RETURN_RIGHT, smoothly moderate cornering speed to match s_ret so we return dead-center
+        #   and straightened BEFORE the endpoint (never overshooting the finish zone!).
+        eff_speed_limit = self._active_speed_limit
+        state_cap: float | None = None
+        if self.state == OvertakeState.PASSING:
+            if self._nearly_passed and rem_route < 30.0:
+                state_cap = clamp(6.6 + (rem_route - 10.0) * (2.2 / 20.0), 6.4, 8.8)
+            else:
+                state_cap = 11.8
+        elif self.state == OvertakeState.RETURN_RIGHT:
+            # Match return speed to the planned quintic return length s_ret so lateral error stays < 0.20 m.
+            state_cap = clamp(0.52 * self._active_s_ret, 5.8, 7.6)
+        elif self.state == OvertakeState.POST_OVERTAKE and rem_route < 10.0:
+            state_cap = 7.5
+        if state_cap is not None:
+            eff_speed_limit = min(eff_speed_limit, state_cap) if eff_speed_limit is not None else state_cap
+
         lon_out = self.lon_ctrl.compute(
             ego_speed=speed,
             dt=dt,
-            speed_limit_mps=self._active_speed_limit,
+            speed_limit_mps=eff_speed_limit,
             max_abs_curvature=max_curv,
             lead_distance=lead_track.gap if lead_track is not None else None,
             lead_speed=lead_track.lead_speed if lead_track is not None else None,
             slope_rad=path_slope,
+            steering_cmd=lat_out.steering,
         )
 
         return VehicleControl(

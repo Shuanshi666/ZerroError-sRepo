@@ -230,7 +230,11 @@ class SingleVehicleRunner:
                 prev_speed = speed
 
                 elapsed = now - t_start
-                t_metric = sim_t if sim_t > 0.0 else elapsed
+                # Use sim_t consistently (including frame 0 sim_t=0.0) whenever scene_status is present
+                # so frame 0 wall-clock elapsed (~0.08s) never mixes with frame 1..4 sim_t (0.033..0.133s)!
+                t_metric = sim_t if msg.scene_status is not None else elapsed
+                if self._speed_window and t_metric <= self._speed_window[-1][0]:
+                    t_metric = elapsed
                 self._speed_window.append((t_metric, speed))
                 win_a = 0.0
                 if len(self._speed_window) >= 2:

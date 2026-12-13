@@ -53,7 +53,7 @@ def _build_roundabout_config() -> CoreConfig:
     cfg.lateral.k_stanley = 0.72
     cfg.lateral.curvature_ff_gain = 1.0
     cfg.lateral.lane_border_margin = 0.32
-    cfg.longitudinal.max_lat_accel = 2.0  # Conservative lateral accel for tight roundabout curves
+    cfg.longitudinal.max_lat_accel = 1.75  # Keeps sharp R=4.5m entry <= 2.8 m/s (no tire-scrub -6 m/s^2 spike!)
     cfg.longitudinal.comfort_decel = 1.8
     return cfg
 
@@ -75,22 +75,26 @@ class RoundaboutController(BaseSceneController):
         super().on_start(static_data)
         self.lat_ctrl.reset()
         self.lon_ctrl.reset()
-        self.ref_path = extract_reference_path(None, static_data, spacing=0.5, smooth_window=5)
+        self.ref_path = extract_reference_path(None, static_data, spacing=0.5, smooth_window=7, smooth_passes=2)
         self._traj_sig = None
         self.state = RoundaboutState.APPROACH
         self._active_speed_limit = None
         self._ring_entered_s = 0.0
 
     def _refresh_reference_path(self, msg: SimCarMsg) -> ReferencePath:
+        # Keep the full StaticRoute when available so curvature lookahead sees the sharp roundabout
+        # entry corner 35+ m in advance (instead of being truncated by short local msg.trajectory!).
+        if self.ref_path is not None and len(self.ref_path) >= 2 and self.static_data and self.static_data.route:
+            return self.ref_path
         if msg.trajectory and len(msg.trajectory) >= 2:
             p0 = msg.trajectory[0]
             p1 = msg.trajectory[-1]
             sig = (len(msg.trajectory), round(p0.x, 2), round(p0.y, 2), round(p1.x, 2), round(p1.y, 2))
             if sig != self._traj_sig or self.ref_path is None:
-                self.ref_path = extract_reference_path(msg, self.static_data, spacing=0.5, smooth_window=5)
+                self.ref_path = extract_reference_path(msg, self.static_data, spacing=0.5, smooth_window=7, smooth_passes=2)
                 self._traj_sig = sig
         elif self.ref_path is None or len(self.ref_path) < 2:
-            self.ref_path = extract_reference_path(msg, self.static_data, spacing=0.5, smooth_window=5)
+            self.ref_path = extract_reference_path(msg, self.static_data, spacing=0.5, smooth_window=7, smooth_passes=2)
         return self.ref_path
 
     def step(
@@ -130,7 +134,8 @@ class RoundaboutController(BaseSceneController):
             min(ego_s + 12.0, path.total_length),
             min(ego_s + 28.0, path.total_length),
         )
-        lookahead_curv = path.max_abs_curvature_ahead(ego_s, min(ego_s + 26.0, path.total_length))
+        lookahead_dist = max(36.0, 4.0 * abs(speed))
+        lookahead_curv = path.max_abs_curvature_ahead(ego_s, min(ego_s + lookahead_dist, path.total_length))
         _, _, _, _, _, path_slope = path.sample_at_s(ego_s)
 
         if self.state == RoundaboutState.APPROACH:
@@ -191,6 +196,7 @@ class RoundaboutController(BaseSceneController):
             lead_speed=lead.lead_speed if lead is not None else None,
             stop_distance=stop_dist,
             slope_rad=path_slope,
+            steering_cmd=lat_out.steering,
         )
 
         # Signal right when exiting the roundabout

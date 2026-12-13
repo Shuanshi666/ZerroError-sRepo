@@ -69,21 +69,54 @@ _NON_BLOCKING_TYPES = frozenset(
 def _estimate_slot_slope_rad(
     slot_x: float,
     slot_y: float,
+    slot_z: float,
     slot_yaw: float,
     ref_path: ReferencePath | None,
     ego_pitch_deg: float,
+    ego_yaw_rad: float = 0.0,
+    obstacles: list[ObstacleInfo] | None = None,
 ) -> float:
-    """Estimate longitudinal grade along slot heading (positive = uphill)."""
+    """Estimate local longitudinal grade along slot heading (positive = uphill).
+
+    Priority 1: 3D z-coordinates of parked vehicles flanking the exact bay (MetaCar's
+    `static_data.route` often dilutes a 10 deg ramp into ~2.3 deg across flat+ramp points!).
+    Priority 2: Live ego pitch `ori_y` (Unity wraps [0,360) with uphill negative).
+    Priority 3: Reference path slope near the slot.
+    """
+    # 1) Direct local 3D grade from parked cars flanking the slot (exact +10.2 deg on 斜坡泊车!)
+    if obstacles:
+        ux, uy = math.cos(slot_yaw), math.sin(slot_yaw)
+        num, den = 0.0, 0.0
+        for obs in obstacles:
+            if obs.type in _NON_BLOCKING_TYPES:
+                continue
+            dx = float(obs.pos_x) - slot_x
+            dy = float(obs.pos_y) - slot_y
+            dist = math.hypot(dx, dy)
+            if 2.0 <= dist <= 16.0:
+                ds = dx * ux + dy * uy
+                if abs(ds) >= 2.0:
+                    dz = float(obs.pos_z) - slot_z
+                    num += ds * dz
+                    den += ds * ds
+        if den > 1.0:
+            obs_slope = math.atan(num / den)
+            if math.radians(3.5) < abs(obs_slope) <= math.radians(30.0):
+                return obs_slope
+
+    # 2) Live ego GNSS pitch (Unity ori_y: 349.8 deg = -10.2 deg -> +10.2 deg uphill)
+    pitch_rad = -wrap_angle(deg_to_rad(ego_pitch_deg))
+    if math.radians(3.5) < abs(pitch_rad) <= math.radians(30.0):
+        align_ego = 1.0 if abs(angle_diff(slot_yaw, ego_yaw_rad)) <= math.pi * 0.5 else -1.0
+        return align_ego * pitch_rad
+
+    # 3) Reference path slope fallback (only when steep enough to reflect actual hill, not diluted flat+ramp)
     if ref_path is not None and len(ref_path) >= 2:
         proj = ref_path.project(slot_x, slot_y)
         _, _, _, path_heading, _, path_slope = ref_path.sample_at_s(proj.s)
-        if abs(path_slope) > math.radians(2.0):
+        if abs(path_slope) > math.radians(3.5):
             align = 1.0 if abs(angle_diff(slot_yaw, path_heading)) <= math.pi * 0.5 else -1.0
             return align * path_slope
-
-    pitch_rad = wrap_angle(deg_to_rad(ego_pitch_deg))
-    if math.radians(2.0) < abs(pitch_rad) <= math.radians(30.0):
-        return pitch_rad
 
     # Default nominal 15-degree uphill grade for Scene 24
     return math.radians(15.0)
@@ -94,6 +127,7 @@ def _select_available_slope_slot(
     ego_x: float,
     ego_y: float,
     ego_pitch_deg: float,
+    ego_yaw_rad: float,
     ref_path: ReferencePath | None,
     max_search_dist: float = 30.0,
     end_point: object | None = None,
@@ -141,9 +175,12 @@ def _select_available_slope_slot(
             slope_rad = _estimate_slot_slope_rad(
                 float(slot_obs.pos_x),
                 float(slot_obs.pos_y),
+                float(slot_obs.pos_z),
                 slot_yaw,
                 ref_path,
                 ego_pitch_deg,
+                ego_yaw_rad=ego_yaw_rad,
+                obstacles=obstacles,
             )
             return ParkingSlot(
                 center_x=float(slot_obs.pos_x),
@@ -219,13 +256,21 @@ class SlopeBayParkingController(BaseSceneController):
                 ego_x,
                 ego_y,
                 ego_pitch_deg,
+                ego_yaw,
                 self.ref_path,
                 max_search_dist=28.0,
                 end_point=ep,
             )
             if slot is None and ep is not None:
                 est_slope = _estimate_slot_slope_rad(
-                    float(ep.x), float(ep.y), ego_yaw, self.ref_path, ego_pitch_deg
+                    float(ep.x),
+                    float(ep.y),
+                    float(getattr(ep, "z", ego_z)),
+                    ego_yaw,
+                    self.ref_path,
+                    ego_pitch_deg,
+                    ego_yaw_rad=ego_yaw,
+                    obstacles=msg.obstacles,
                 )
                 slot = infer_parking_slot_from_endpoint(
                     ep,
@@ -239,7 +284,16 @@ class SlopeBayParkingController(BaseSceneController):
                 )
             if slot is not None:
                 roads = self.static_data.roads if self.static_data else None
-                self.parking.start(ego_x, ego_y, ego_yaw, slot, ego_z=ego_z, roads=roads, obstacles=msg.obstacles)
+                self.parking.start(
+                    ego_x,
+                    ego_y,
+                    ego_yaw,
+                    slot,
+                    ego_z=ego_z,
+                    roads=roads,
+                    obstacles=msg.obstacles,
+                    approach_lon=self.lon,
+                )
                 self._parking_active = True
                 logger.info(
                     "Engaged SLOPE_PARALLEL parking for slot (%.2f, %.2f), slope=%.1f deg",
@@ -259,7 +313,7 @@ class SlopeBayParkingController(BaseSceneController):
         ego_s = proj.s
         _, _, _, _, _, slope_rad = self.ref_path.sample_at_s(ego_s)
         if abs(slope_rad) < math.radians(1.0):
-            pitch_w = wrap_angle(deg_to_rad(ego_pitch_deg))
+            pitch_w = -wrap_angle(deg_to_rad(ego_pitch_deg))
             if math.radians(2.0) < abs(pitch_w) <= math.radians(30.0):
                 slope_rad = pitch_w
 

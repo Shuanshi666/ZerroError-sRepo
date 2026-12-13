@@ -37,6 +37,7 @@ from core import (  # noqa: E402
     ParkingType,
     ReferencePath,
     SingleVehicleRunner,
+    angle_diff,
     build_reference_path,
     deg_to_rad,
     metacar_ori_z_to_yaw,
@@ -48,6 +49,7 @@ from core import (  # noqa: E402
     obb_intersects,
     project_obstacles,
     world_to_ego,
+    wrap_angle,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,55 @@ _NON_BLOCKING_TYPES = frozenset(
 )
 
 
+def _detect_steep_slot_slope_rad(
+    slot_x: float,
+    slot_y: float,
+    slot_z: float,
+    slot_yaw: float,
+    ref_path: ReferencePath | None,
+    ego_pitch_deg: float,
+    ego_yaw_rad: float,
+    obstacles: list[ObstacleInfo],
+) -> float:
+    """Return non-zero slope ONLY when the bay actually sits on a steep (>4 deg) incline.
+
+    Leaves flat-ground Scene 23 (irregular parking) 100% untouched (0.0 rad), while preventing
+    uphill stall/rollback if this controller is invoked on a sloped bay scene.
+    """
+    ux, uy = math.cos(slot_yaw), math.sin(slot_yaw)
+    num, den = 0.0, 0.0
+    for obs in obstacles:
+        if obs.type in _NON_BLOCKING_TYPES:
+            continue
+        dx = float(obs.pos_x) - slot_x
+        dy = float(obs.pos_y) - slot_y
+        dist = math.hypot(dx, dy)
+        if 2.0 <= dist <= 16.0:
+            ds = dx * ux + dy * uy
+            if abs(ds) >= 2.0:
+                dz = float(obs.pos_z) - slot_z
+                num += ds * dz
+                den += ds * ds
+    if den > 1.0:
+        obs_slope = math.atan(num / den)
+        if math.radians(4.0) < abs(obs_slope) <= math.radians(30.0):
+            return obs_slope
+
+    pitch_rad = -wrap_angle(deg_to_rad(ego_pitch_deg))
+    if math.radians(4.0) < abs(pitch_rad) <= math.radians(30.0):
+        align_ego = 1.0 if abs(angle_diff(slot_yaw, ego_yaw_rad)) <= math.pi * 0.5 else -1.0
+        return align_ego * pitch_rad
+
+    if ref_path is not None and len(ref_path) >= 2:
+        proj = ref_path.project(slot_x, slot_y)
+        _, _, _, path_heading, _, path_slope = ref_path.sample_at_s(proj.s)
+        if math.radians(4.0) < abs(path_slope) <= math.radians(30.0):
+            align = 1.0 if abs(angle_diff(slot_yaw, path_heading)) <= math.pi * 0.5 else -1.0
+            return align * path_slope
+
+    return 0.0
+
+
 def _select_available_slot(
     obstacles: list[ObstacleInfo],
     ego_x: float,
@@ -71,6 +122,9 @@ def _select_available_slot(
     parking_type: ParkingType,
     max_search_dist: float = 30.0,
     end_point: object | None = None,
+    ref_path: ReferencePath | None = None,
+    ego_pitch_deg: float = 0.0,
+    ego_yaw_rad: float = 0.0,
 ) -> ParkingSlot | None:
     """Find the target unoccupied PARKING_SLOT obstacle within range (preferring end_point if provided)."""
     candidates: list[tuple[float, ObstacleInfo]] = []
@@ -112,6 +166,16 @@ def _select_available_slot(
         if not occupied:
             _, ey = world_to_ego(ego_x, ego_y, slot_obs.pos_x, slot_obs.pos_y, slot_yaw)
             entry_side = 1 if ey >= 0.0 else -1
+            slope_rad = _detect_steep_slot_slope_rad(
+                float(slot_obs.pos_x),
+                float(slot_obs.pos_y),
+                float(slot_obs.pos_z),
+                slot_yaw,
+                ref_path,
+                ego_pitch_deg,
+                ego_yaw_rad,
+                obstacles,
+            )
             return ParkingSlot(
                 center_x=float(slot_obs.pos_x),
                 center_y=float(slot_obs.pos_y),
@@ -120,7 +184,7 @@ def _select_available_slot(
                 length=slot_len,
                 width=slot_w,
                 parking_type=parking_type,
-                slope_rad=0.0,
+                slope_rad=slope_rad,
                 entry_side=entry_side,
             )
 
@@ -172,20 +236,49 @@ class IrregularParkingController(BaseSceneController):
         pose = msg.pose_gnss
         ego_x, ego_y, ego_z = float(pose.pos_x), float(pose.pos_y), float(pose.pos_z)
         ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
+        ego_pitch_deg = float(pose.ori_y)
         speed = float(msg.main_vehicle.speed)
 
         if not self._parking_active:
             ep = msg.scene_status.end_point if msg.scene_status else None
             slot = _select_available_slot(
-                msg.obstacles, ego_x, ego_y, ParkingType.IRREGULAR, max_search_dist=28.0, end_point=ep
+                msg.obstacles,
+                ego_x,
+                ego_y,
+                ParkingType.IRREGULAR,
+                max_search_dist=28.0,
+                end_point=ep,
+                ref_path=self.ref_path,
+                ego_pitch_deg=ego_pitch_deg,
+                ego_yaw_rad=ego_yaw,
             )
             if slot is None:
                 slot = infer_parking_slot_from_endpoint(
                     ep, ego_x, ego_y, ego_yaw, msg.obstacles, ParkingType.IRREGULAR, max_trigger_dist=22.0
                 )
+                if slot is not None:
+                    slot.slope_rad = _detect_steep_slot_slope_rad(
+                        slot.center_x,
+                        slot.center_y,
+                        slot.center_z,
+                        slot.yaw_rad,
+                        self.ref_path,
+                        ego_pitch_deg,
+                        ego_yaw,
+                        msg.obstacles,
+                    )
             if slot is not None:
                 roads = self.static_data.roads if self.static_data else None
-                self.parking.start(ego_x, ego_y, ego_yaw, slot, ego_z=ego_z, roads=roads, obstacles=msg.obstacles)
+                self.parking.start(
+                    ego_x,
+                    ego_y,
+                    ego_yaw,
+                    slot,
+                    ego_z=ego_z,
+                    roads=roads,
+                    obstacles=msg.obstacles,
+                    approach_lon=self.lon,
+                )
                 self._parking_active = True
                 logger.info(
                     "Engaged IRREGULAR parking for slot (%.2f, %.2f), yaw=%.1f deg",

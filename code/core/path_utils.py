@@ -182,6 +182,52 @@ def smooth_polyline(points: np.ndarray, window: int = 5, passes: int = 2) -> np.
     return out
 
 
+def estimate_chord_curvature(
+    points: np.ndarray,
+    cum_s: np.ndarray,
+    half_span_m: float = 1.8,
+) -> np.ndarray:
+    """Compute signed Menger curvature over a wheelbase-scale physical chord [s - h, s, s + h].
+
+    Exact (1/R) on any true circular arc while immune to single-vertex discretization kinks
+    produced when resampling polygonal map routes (e.g. MetaCar StaticRoute) to 0.35-0.5 m.
+    """
+    n = len(points)
+    if n < 3 or len(cum_s) != n:
+        return estimate_curvature(points)
+    total_s = float(cum_s[-1])
+    if total_s < 0.5:
+        return estimate_curvature(points)
+    avg_ds = total_s / max(n - 1, 1)
+    k = max(1, int(round(half_span_m / max(avg_ds, 1e-3))))
+    if 2 * k >= n:
+        return estimate_curvature(points)
+
+    xy = points[:, :2]
+    p0 = xy[: -2 * k]
+    p1 = xy[k:-k]
+    p2 = xy[2 * k :]
+
+    v1 = p1 - p0
+    v2 = p2 - p1
+    v3 = p2 - p0
+    l1 = np.hypot(v1[:, 0], v1[:, 1])
+    l2 = np.hypot(v2[:, 0], v2[:, 1])
+    l3 = np.hypot(v3[:, 0], v3[:, 1])
+    cross = v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]
+    denom = l1 * l2 * l3
+    valid = denom > 1e-6
+
+    mid = np.zeros(len(p1), dtype=np.float64)
+    mid[valid] = 2.0 * cross[valid] / denom[valid]
+
+    curv = np.zeros(n, dtype=np.float64)
+    curv[k:-k] = mid
+    curv[:k] = mid[0]
+    curv[-k:] = mid[-1]
+    return curv
+
+
 def build_reference_path(
     raw_points: Sequence[object] | np.ndarray,
     spacing: float = 0.5,
@@ -199,7 +245,13 @@ def build_reference_path(
         smoothed = resampled
     cum_s = compute_cumulative_s(smoothed)
     headings = compute_headings(smoothed)
-    curvatures = estimate_curvature(smoothed)
+    # Use wheelbase-scale chord curvature for smoothed driving routes (eliminates polygonal
+    # kink spikes while preserving exact 1/R); keep raw 3-pt curvature for smooth_passes=0 (parking).
+    curvatures = (
+        estimate_chord_curvature(smoothed, cum_s, half_span_m=1.8)
+        if smooth_passes > 0
+        else estimate_curvature(smoothed)
+    )
     slopes = compute_slopes(smoothed, cum_s)
     return ReferencePath(
         points=smoothed,
@@ -215,17 +267,24 @@ def extract_reference_path(
     static_data: SceneStaticData | None = None,
     spacing: float = 0.5,
     smooth_window: int = 5,
+    smooth_passes: int = 1,
 ) -> ReferencePath:
     """Extract reference path with fallback order: msg.trajectory -> static_data.route -> lane centerline."""
     if msg is not None and msg.trajectory and len(msg.trajectory) >= 2:
-        return build_reference_path(msg.trajectory, spacing=spacing, smooth_window=smooth_window)
+        return build_reference_path(
+            msg.trajectory, spacing=spacing, smooth_window=smooth_window, smooth_passes=smooth_passes
+        )
     if static_data is not None and static_data.route and len(static_data.route) >= 2:
-        return build_reference_path(static_data.route, spacing=spacing, smooth_window=smooth_window)
+        return build_reference_path(
+            static_data.route, spacing=spacing, smooth_window=smooth_window, smooth_passes=smooth_passes
+        )
     if static_data is not None and static_data.roads:
         for road in static_data.roads:
             for lane in road.lanes:
                 if len(lane.path_points) >= 2:
-                    return build_reference_path(lane.path_points, spacing=spacing, smooth_window=smooth_window)
+                    return build_reference_path(
+                        lane.path_points, spacing=spacing, smooth_window=smooth_window, smooth_passes=smooth_passes
+                    )
     return ReferencePath(
         points=np.zeros((0, 3), dtype=np.float64),
         s=np.zeros(0, dtype=np.float64),
