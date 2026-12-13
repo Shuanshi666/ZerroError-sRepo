@@ -139,12 +139,40 @@ def obstacle_world_velocity(
     return vx, vy
 
 
+def is_overhead_gantry_obstacle(
+    obs: ObstacleInfo,
+    traffic_light_groups: Sequence[TrafficLightGroupInfo] | None = None,
+) -> bool:
+    """Return True if a STATIC obstacle is an overhead traffic-light gantry / cantilever pole.
+
+    In MetaCar crossroad scenes, traffic-light gantries are also emitted inside `msg.obstacles`
+    as `ObstacleType.STATIC` (`id=-1`) at the exact `(x, y)` of `TrafficLightInfo.position` with
+    thin overhead bar dimensions such as `L=0.4, W=10.6` or `L=10.6, W=0.4`.
+    """
+    if obs.type != ObstacleType.STATIC:
+        return False
+    pos_z = float(getattr(obs, "pos_z", 0.0))
+    if pos_z >= 2.3:
+        return True
+    obs_l = abs(float(getattr(obs, "length", 0.0)))
+    obs_w = abs(float(getattr(obs, "width", 0.0)))
+    if traffic_light_groups:
+        ox, oy = float(obs.pos_x), float(obs.pos_y)
+        for grp in traffic_light_groups:
+            for lt in grp.traffic_lights or []:
+                if math.hypot(ox - float(lt.position.x), oy - float(lt.position.y)) <= 2.5:
+                    if int(obs.id) < 0 or max(obs_l, obs_w) >= 5.0 or min(obs_l, obs_w) <= 1.0:
+                        return True
+    return False
+
+
 def project_obstacles(
     obstacles: Sequence[ObstacleInfo],
     path: ReferencePath,
     ego_s: float,
     ego_speed: float,
     ego_length: float = 4.8,
+    traffic_light_groups: Sequence[TrafficLightGroupInfo] | None = None,
 ) -> list[ProjectedObstacle]:
     """Project obstacles onto the reference path Frenet frame."""
     if len(path) < 2:
@@ -197,7 +225,10 @@ def project_obstacles(
                 ttc=ttc,
                 is_vehicle=obs.type in VEHICLE_OBSTACLE_TYPES,
                 is_vulnerable=obs.type in VULNERABLE_OBSTACLE_TYPES,
-                is_static_hazard=obs.type in STATIC_HAZARD_TYPES,
+                is_static_hazard=(
+                    obs.type in STATIC_HAZARD_TYPES
+                    and not is_overhead_gantry_obstacle(obs, traffic_light_groups)
+                ),
             )
         )
     return results
@@ -220,10 +251,21 @@ def find_lead_vehicle(
             continue
         if po.rel_s <= 0.0 or po.rel_s > pcfg.lead_vehicle_lookahead:
             continue
-        half_obs_w = 0.5 * max(po.obstacle.width, 0.5)
+        obs = po.obstacle
+        if (
+            obs.type == ObstacleType.STATIC
+            and int(obs.id) < 0
+            and min(abs(float(obs.length)), abs(float(obs.width))) <= 0.85
+            and max(abs(float(obs.length)), abs(float(obs.width))) >= 8.0
+            and abs(po.d) > 2.2
+        ):
+            continue
+        # Cap half-width contribution so wide roadside structures / overhead gantries
+        # centered outside the lane cannot spill across into the ego driving corridor.
+        half_obs_w = min(0.5 * max(obs.width, 0.5), 1.6)
         if abs(po.d) > lat_lim + half_obs_w * 0.5:
             continue
-        gap = max(0.0, po.rel_s - 0.5 * (ego_length + max(po.obstacle.length, 0.5)))
+        gap = max(0.0, po.rel_s - 0.5 * (ego_length + max(obs.length, 0.5)))
         rel_speed = ego_speed - po.lon_speed
         ttc = gap / rel_speed if rel_speed > 0.1 else float("inf")
         if best is None or gap < best.gap:

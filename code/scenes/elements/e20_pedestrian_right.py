@@ -165,7 +165,14 @@ class PedestrianRightController(BaseSceneController):
         lane_match = match_ego_to_lane(ego_x, ego_y, roads, ego_yaw_rad=ego_yaw) if roads else None
         road_id = lane_match.road.id if lane_match else None
 
-        projected = project_obstacles(msg.obstacles, self.ref_path, ego_s, speed, ego_length=ego_len)
+        projected = project_obstacles(
+            msg.obstacles,
+            self.ref_path,
+            ego_s,
+            speed,
+            ego_length=ego_len,
+            traffic_light_groups=msg.traffic_light_groups,
+        )
         lead = find_lead_vehicle(projected, speed, ego_length=ego_len, cfg=self.config.perception)
 
         # Evaluate right-turn traffic light (handles dedicated right arrow AND circular full-disc green)
@@ -238,14 +245,15 @@ class PedestrianRightController(BaseSceneController):
             self._turn_s_start is not None and 0.0 <= self._turn_s_start - ego_s <= 35.0
         )
 
-        state_sig = f"{tl_dec.reason}|{tl_dec.light_state}|vru={vru_stop is not None}"
+        state_sig = f"{tl_dec.reason}|{tl_dec.light_state}|vru={vru_stop is not None}|lead={lead is not None}"
         if state_sig != self._last_log_state:
             logger.info(
-                "PedestrianRight tl=%s(%s, rem=%s) vru_stop=%s stop_dist=%s ego_s=%.1f",
+                "PedestrianRight tl=%s(%s, rem=%s) vru_stop=%s lead_gap=%s stop_dist=%s ego_s=%.1f",
                 tl_dec.reason,
                 tl_dec.light_state.name if tl_dec.light_state else "None",
                 f"{tl_dec.remaining_time:.1f}" if tl_dec.remaining_time is not None else "-",
                 f"{vru_stop:.2f}" if vru_stop is not None else "None",
+                f"{lead.gap:.2f}" if lead is not None else "None",
                 f"{stop_dist:.2f}" if stop_dist is not None else "None",
                 ego_s,
             )

@@ -32,9 +32,11 @@ from .geometry import (
 )
 from .lateral_controller import LateralController, LateralOutput
 from .longitudinal_controller import (
+    ABSPhase,
     LongitudinalController,
     LongitudinalOutput,
     LongitudinalState,
+    ShiftStage,
 )
 from .parking import (
     ParkingController,
@@ -70,6 +72,7 @@ from .perception import (
     evaluate_traffic_light,
     find_lead_vehicle,
     find_vulnerable_road_users,
+    is_overhead_gantry_obstacle,
     obstacle_world_velocity,
     parse_speed_limit_signs,
     parse_speed_limit_text,
@@ -123,6 +126,8 @@ __all__ = [
     "LateralController",
     "LateralOutput",
     "LongitudinalState",
+    "ABSPhase",
+    "ShiftStage",
     "LongitudinalOutput",
     "LongitudinalController",
     # perception
@@ -131,6 +136,7 @@ __all__ = [
     "LaneGapStatus",
     "TrafficLightDecision",
     "TrafficLightMonitor",
+    "is_overhead_gantry_obstacle",
     "obstacle_world_velocity",
     "project_obstacles",
     "find_lead_vehicle",

@@ -52,17 +52,22 @@ from metacar import (  # noqa: E402
 )
 
 from core import (  # noqa: E402
+    ABSPhase,
     CoreConfig,
     LongitudinalController,
+    LongitudinalState,
     OBB2D,
     ParkingPhase,
     ParkingPlanner,
     ParkingSlot,
     ParkingType,
+    ShiftStage,
     TrafficLightMonitor,
     angle_diff,
     build_reference_path,
+    find_lead_vehicle,
     infer_parking_slot_from_endpoint,
+    is_overhead_gantry_obstacle,
     metacar_ori_z_to_yaw,
     obb_corners,
     obb_distance,
@@ -1175,6 +1180,259 @@ class TestRegressionFixes(unittest.TestCase):
         self.assertTrue(hold_done, "Failed to complete 5s hold on lagged MetaCar plant")
         self.assertLessEqual(abs(target_x - x), 0.15, f"MetaCar lagged stop err {abs(target_x - x):.3f} m > 0.15 m")
         self.assertLess(max_abs_a, 4.8, f"MetaCar lagged peak |a| {max_abs_a:.2f} m/s^2 exceeded 4.8 m/s^2")
+
+    def test_pedestrian_right_ignores_overhead_traffic_light_gantry_e20(self) -> None:
+        """Reproduces PedestrianRightController_diag.txt: STATIC#-1 overhead TL gantry must NOT stall right turn."""
+        tl_gantry_nw = _make_obs(-1, ObstacleType.STATIC, x=-20.23, y=9.67, ori_z_deg=90.0, length=0.4, width=10.6)
+        tl_gantry_ne = _make_obs(-1, ObstacleType.STATIC, x=9.67, y=20.22, ori_z_deg=180.0, length=10.6, width=0.4)
+        real_cone = _make_obs(77, ObstacleType.ROAD_OBSTACLE, x=-25.0, y=5.59, ori_z_deg=0.0, length=0.8, width=0.8)
+        real_barrier = _make_obs(78, ObstacleType.STATIC, x=-25.0, y=5.59, ori_z_deg=0.0, length=1.2, width=2.2)
+
+        def _make_group(right_s, right_rem, str_s, str_rem):
+            return [
+                TrafficLightGroupInfo.model_construct(
+                    id="0",
+                    traffic_lights=[
+                        TrafficLightInfo.model_construct(
+                            id="0", road_id="1", position=Vector3(-9.67, -20.22, 0.0),
+                            left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                            straight_state=str_s, straight_remaining_time=str_rem,
+                            right_state=right_s, right_remaining_time=right_rem,
+                        ),
+                        TrafficLightInfo.model_construct(
+                            id="1", road_id="4", position=Vector3(9.67, 20.22, 0.0),
+                            left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                            straight_state=TrafficLightState.RED, straight_remaining_time=16.0,
+                            right_state=TrafficLightState.RED, right_remaining_time=16.0,
+                        ),
+                        TrafficLightInfo.model_construct(
+                            id="2", road_id="3", position=Vector3(-20.23, 9.67, 0.0),
+                            left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                            straight_state=TrafficLightState.RED, straight_remaining_time=16.0,
+                            right_state=TrafficLightState.RED, right_remaining_time=16.0,
+                        ),
+                        TrafficLightInfo.model_construct(
+                            id="3", road_id="6", position=Vector3(20.23, -9.67, 0.0),
+                            left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                            straight_state=TrafficLightState.RED, straight_remaining_time=16.0,
+                            right_state=TrafficLightState.RED, right_remaining_time=16.0,
+                        ),
+                    ],
+                )
+            ]
+
+        grp0 = _make_group(TrafficLightState.RED, 5.7, TrafficLightState.GREEN, 5.7)
+        self.assertTrue(is_overhead_gantry_obstacle(tl_gantry_nw, grp0))
+        self.assertTrue(is_overhead_gantry_obstacle(tl_gantry_ne, grp0))
+        self.assertFalse(is_overhead_gantry_obstacle(real_cone, grp0))
+        self.assertFalse(is_overhead_gantry_obstacle(real_barrier, grp0))
+
+        # Even WITHOUT traffic_light_groups passed, off-lane wide gantry must NOT trigger find_lead_vehicle,
+        # while a real in-lane cone/barrier MUST still be detected!
+        west_path = build_reference_path([Vector3(float(x), 5.59, 0.0) for x in np.linspace(-5.0, -35.0, 31)])
+        proj_gantry = project_obstacles([tl_gantry_nw], west_path, ego_s=5.0, ego_speed=3.0)
+        self.assertIsNone(find_lead_vehicle(proj_gantry, ego_speed=3.0))
+        proj_real = project_obstacles([tl_gantry_nw, real_barrier], west_path, ego_s=5.0, ego_speed=3.0)
+        lead_real = find_lead_vehicle(proj_real, ego_speed=3.0)
+        self.assertIsNotNone(lead_real)
+        assert lead_real is not None
+        self.assertEqual(lead_real.obstacle.id, 78)
+
+        # Full closed-loop e20 right turn with BOTH real STATIC#-1 overhead gantries present
+        pts = [Vector3(-5.59, float(y), 0.0) for y in np.linspace(39.27, 20.0, 20)]
+        for ang in np.linspace(0.0, -0.5 * math.pi, 18)[1:]:
+            pts.append(Vector3(-20.0 + 14.41 * math.cos(ang), 20.0 + 14.41 * math.sin(ang), 0.0))
+        pts += [Vector3(float(x), 5.59, 0.0) for x in np.linspace(-20.5, -32.41, 15)]
+        static = SceneStaticData.model_construct(
+            roads=[],
+            route=pts,
+            sub_scenes=[SubSceneInfo.model_construct(name="有行人右转", start_point=pts[0], end_point=pts[-1])],
+            vla_extension=None,
+        )
+        ctrl = PedestrianRightController()
+        ctrl.on_start(static)
+        x, y, oz, v = -5.59, 39.27, 90.0, 0.0
+        min_y_red = 999.0
+        for k in range(500):
+            t = k * 0.05
+            if t < 5.7:
+                rem = max(0.0, 5.7 - t)
+                grp = _make_group(TrafficLightState.RED, rem, TrafficLightState.GREEN, rem)
+            else:
+                rem = max(0.0, 15.7 - t)
+                grp = _make_group(TrafficLightState.GREEN, rem, TrafficLightState.RED, rem)
+            vc = ctrl.step(
+                _make_msg(
+                    x, y, ori_z_deg=oz, speed=v,
+                    obstacles=[tl_gantry_nw, tl_gantry_ne],
+                    end_point=(-32.41, 5.59, 0.0), used_time=t, traffic_light_groups=grp,
+                ),
+                [],
+                dt=0.05,
+            )
+            x, y, oz, v = _step_metacar_kinematics(x, y, oz, v, vc, dt=0.05)
+            if t < 5.65:
+                min_y_red = min(min_y_red, y)
+            if math.hypot(x - (-32.41), y - 5.59) < 1.8:
+                break
+        self.assertGreater(min_y_red, 20.0, f"e20 ran red right arrow! min_y={min_y_red:.2f}")
+        self.assertLess(x, -30.0, f"e20 stalled before NW overhead gantry! final pos=({x:.2f},{y:.2f})")
+
+    def test_tc_and_abs_metacar_digital_twin_all_regimes(self) -> None:
+        """Verify TC (Launch Control + Spool Cap + STM 1->2 upshift) & ABS (3-phase APPLY/HOLD/RELEASE) keep |a| < 4.5."""
+        from collections import deque
+
+        def _run_twin(shift_trigger_frames: int, target_x: float | None = None, reverse: bool = False):
+            cfg = CoreConfig()
+            lon = LongitudinalController(cfg.vehicle, cfg.longitudinal)
+            if reverse:
+                lon._high_torque_1st_gear = True
+                lon._high_gain_brake = True
+            dt = 1.0 / 30.0
+            v, x, t = 0.0, 0.0, 0.0
+            gear_idx = 1
+            rev_limited = False
+            high_th_frames = 0
+            shift_cd = -1
+            th_pipe = deque([0.0, 0.0], maxlen=2)
+            br_pipe = deque([0.0, 0.0, 0.0], maxlen=3)
+            zero_th = 0
+            clutch = False
+            spool_t = 0.0
+            max_abs_a = 0.0
+            abs_phases: set[ABSPhase] = set()
+            hold_done = False
+
+            n_steps = 900 if target_x is not None else 420
+            for f in range(n_steps):
+                t += dt
+                rem = None
+                if target_x is not None:
+                    traveled = (-x) if reverse else x
+                    rem = max(0.0, target_x - traveled)
+                out = lon.compute(
+                    ego_speed=v,
+                    dt=dt,
+                    speed_limit_mps=1.4 if reverse else (60.0 / 3.6),
+                    stop_distance=rem,
+                    reverse=reverse,
+                )
+                abs_phases.add(out.abs_phase)
+                eff_th = th_pipe[0]
+                eff_br = br_pipe[0]
+                th_pipe.append(out.throttle)
+                br_pipe.append(out.brake)
+
+                if (not reverse) and t < 0.83:
+                    v_new = -0.002 if (f % 4 == 0) else (0.002 if (f % 4 == 2) else 0.0)
+                    a = (v_new - v) / dt
+                    v = v_new
+                elif out.gear == GearMode.PARKING:
+                    a = (0.0 - v) / dt
+                    v = 0.0
+                elif out.gear == GearMode.REVERSE:
+                    if eff_th > 0.002:
+                        spool_t += dt
+                        if spool_t >= 0.30:
+                            clutch = True
+                    else:
+                        spool_t = 0.0
+                        clutch = False
+                    a_drv = (-220.0 * eff_th) if clutch else 0.0
+                    a_brk = (38.0 * eff_br) if v < -0.02 else 0.0
+                    drag = 0.27 if v < -0.05 else 0.0
+                    v_new = v + (a_drv + a_brk + drag) * dt
+                    if v < 0.0 and v_new > 0.0 and eff_br > 0.01:
+                        v_new = 0.0
+                    a = (v_new - v) / dt
+                    v = v_new
+                    x += v * dt
+                else:
+                    if v < 3.0:
+                        gear_idx = 1
+                        rev_limited = False
+                    if gear_idx == 1 and rev_limited:
+                        if eff_th >= 0.985:
+                            high_th_frames += 1
+                            if high_th_frames >= shift_trigger_frames and shift_cd < 0:
+                                shift_cd = 3
+                        else:
+                            high_th_frames = 0
+                    if shift_cd > 0:
+                        shift_cd -= 1
+                        if shift_cd == 0:
+                            gear_idx = 2
+                            rev_limited = False
+                            shift_cd = -1
+                    if gear_idx == 1 and v < 2.0:
+                        if eff_th <= 0.0005:
+                            zero_th += 1
+                            if zero_th >= 4:
+                                clutch = False
+                                spool_t = 0.0
+                        else:
+                            zero_th = 0
+                            if not clutch:
+                                spool_t += dt
+                                if spool_t >= 0.35:
+                                    clutch = True
+                    else:
+                        clutch = True
+                    if gear_idx == 1:
+                        if v >= 5.10:
+                            rev_limited = True
+                        elif v < 4.74:
+                            rev_limited = False
+                        if rev_limited or (not clutch) or shift_cd > 0:
+                            a_drv = 0.0
+                        else:
+                            g1 = 480.0 if v < 0.8 else (420.0 if v < 1.9 else 105.0)
+                            a_drv = g1 * eff_th
+                    else:
+                        a_drv = 15.0 * eff_th
+                    a_brk = (38.0 * eff_br) if v > 0.02 else 0.0
+                    drag = (0.24 + 0.004 * v * v) if v > 0.05 else 0.0
+                    v_new = max(0.0, v + (a_drv - a_brk - drag) * dt)
+                    a = (v_new - v) / dt
+                    v = v_new
+                    x += v * dt
+                max_abs_a = max(max_abs_a, abs(a))
+                if out.hold_complete:
+                    hold_done = True
+                    break
+            return v, x, gear_idx, max_abs_a, hold_done, abs_phases
+
+        # 1) Launch + clutch spool + 1->2 STM upshift across 1f/2f/3f shift trigger models
+        for trig in (1, 2, 3):
+            v, _, gear_idx, max_a, _, _ = _run_twin(shift_trigger_frames=trig)
+            self.assertEqual(gear_idx, 2, f"STM failed to upshift for trig={trig}f")
+            self.assertGreaterEqual(v, 15.0, f"Failed to reach cruise speed for trig={trig}f: v={v:.2f}")
+            self.assertLess(max_a, 4.5, f"Peak |a|={max_a:.2f} >= 4.5 m/s^2 for trig={trig}f")
+
+        # 2) Forward acceleration + high-gain 38 m/s^2 hydraulic ABS precision stop @ 45m
+        _, x_stop, _, max_a_s, hold_s, phases = _run_twin(shift_trigger_frames=1, target_x=45.0)
+        self.assertTrue(hold_s, "Failed 5s hold at 45m on MetaCar twin")
+        self.assertLessEqual(abs(45.0 - x_stop), 0.15, f"ABS stop error too large: {abs(45.0 - x_stop):.3f}m")
+        self.assertLess(max_a_s, 4.5, f"ABS stop peak |a|={max_a_s:.2f} >= 4.5 m/s^2")
+        self.assertIn(ABSPhase.HOLD, phases, "Bosch ABS HOLD phase never engaged during hydraulic braking")
+
+        # 3) Reverse clutch spool-up + precision stop @ 8m
+        _, x_rev, _, max_a_r, hold_r, _ = _run_twin(shift_trigger_frames=1, target_x=8.0, reverse=True)
+        self.assertTrue(hold_r, "Failed 5s hold in reverse on MetaCar twin")
+        self.assertLessEqual(abs(8.0 - (-x_rev)), 0.15, f"Reverse stop error too large: {abs(8.0 + x_rev):.3f}m")
+        self.assertLess(max_a_r, 4.5, f"Reverse peak |a|={max_a_r:.2f} >= 4.5 m/s^2")
+
+        # 4) Traffic-stop HOLD anti-chatter against -0.06 m/s WheelCollider micro-bounces
+        cfg = CoreConfig()
+        lon = LongitudinalController(cfg.vehicle, cfg.longitudinal)
+        lon._high_torque_1st_gear = True
+        lon._high_gain_brake = True
+        for f in range(90):
+            v_meas = -0.06 if (f > 20 and f % 5 == 0) else (0.02 if f > 20 else max(0.0, 0.5 - 0.025 * f))
+            out = lon.compute(ego_speed=v_meas, dt=1.0 / 30.0, speed_limit_mps=12.0, lead_distance=5.4, lead_speed=0.0)
+            if f > 25:
+                self.assertEqual(out.state, LongitudinalState.HOLD)
+                self.assertEqual(out.throttle, 0.0)
 
 
 if __name__ == "__main__":

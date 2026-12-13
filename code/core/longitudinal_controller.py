@@ -1,4 +1,18 @@
-"""State Machine + Linear Continuous Mapping longitudinal controller with dual accel guardrail."""
+"""State Machine + Linear Continuous Mapping longitudinal controller with TC & ABS supervision.
+
+Architecture:
+1. 6-state longitudinal state machine (ACCEL / CRUISE / DECEL / PRECISION_STOP / HOLD / REVERSE)
+   with continuous linear throttle/brake mapping and slope gravity feedforward.
+2. Automotive-inspired Traction Control (TC) supervisory layer:
+   - Standstill Launch Control (LC) & anti-jitter deadband
+   - Anti-clutch-slam spool-up torque envelope for high-torque 1st gear & reverse
+   - Jerk-predictive torque feathering (compensating MetaCar's 2-3 frame actuator lag)
+   - Shift Torque Management (STM): pulsed 1st->2nd kickdown + immediate pre-engagement torque cut
+3. Automotive-inspired Anti-lock Braking System (ABS) supervisory layer:
+   - Online hydraulic brake gain / effective ceiling estimation
+   - Bosch-style 3-phase hydraulic modulation (APPLY / HOLD / RELEASE) with jerk prediction
+   - Standstill HOLD hysteresis & gentle PARKING lockup to eliminate WheelCollider bounce
+"""
 
 from __future__ import annotations
 
@@ -24,6 +38,25 @@ class LongitudinalState(Enum):
     REVERSE = "REVERSE"
 
 
+class ABSPhase(Enum):
+    """Bosch-style 3-phase ABS hydraulic pressure modulation state."""
+
+    OFF = "OFF"
+    APPLY = "APPLY"
+    HOLD = "HOLD"
+    RELEASE = "RELEASE"
+
+
+class ShiftStage(Enum):
+    """TC Shift Torque Management (STM) stages for smooth 1st->2nd upshift."""
+
+    IDLE = "IDLE"
+    PROBE = "PROBE"
+    KICK = "KICK"
+    TORQUE_CUT = "TORQUE_CUT"
+    VERIFY = "VERIFY"
+
+
 @dataclass
 class LongitudinalOutput:
     """Output of the longitudinal controller for a single control step."""
@@ -36,6 +69,9 @@ class LongitudinalOutput:
     estimated_accel: float  # m/s^2 (sliding-window longitudinal acceleration)
     hold_elapsed: float  # seconds spent in HOLD state
     hold_complete: bool  # True once hold_elapsed >= configured hold_duration_sec
+    tc_active: bool = False  # True when Traction Control actively limited/feathered throttle
+    abs_phase: ABSPhase = ABSPhase.OFF  # Active ABS hydraulic modulation phase
+    shift_stage: ShiftStage = ShiftStage.IDLE  # Active TC Shift Torque Management stage
 
 
 class LongitudinalController:
@@ -73,17 +109,33 @@ class LongitudinalController:
         self._speed_history: deque[tuple[float, float]] = deque(maxlen=max(self.cfg.accel_window_size, 2))
         self._sim_time: float = 0.0
         self._prev_speed: float | None = None
+        self._prev_inst_accel: float = 0.0
         self._inst_accel: float = 0.0
+        self._jerk_ema: float = 0.0
         self._estimated_accel: float = 0.0
         self._accel_throttle_cmd: float = 0.0
         self._reverse_throttle_cmd: float = 0.0
         self._dyn_brake_scale: float = 1.0
+        # Online powertrain & hydraulic brake gain observers
         self._high_torque_1st_gear: bool = False
         self._high_gain_brake: bool = False
+        self._in_high_gear: bool = False
         self._standstill_accel_time: float = 0.0
+        self._saw_standstill_jitter: bool = False
         self._low_speed_stall_time: float = 0.0
         self._recent_throttles: deque[float] = deque(maxlen=5)
         self._recent_brakes: deque[float] = deque(maxlen=5)
+        # TC adaptive torque scale & Shift Torque Management (STM) state
+        self._tc_1st_gain_scale: float = 1.0
+        self._shift_stage: ShiftStage = ShiftStage.IDLE
+        self._shift_stage_frames: int = 0
+        self._shift_attempt: int = 0
+        self._shift_plateau_time: float = 0.0
+        self._shift_stm_exhausted: bool = False
+        # ABS 3-phase hydraulic modulator & adaptive brake limit
+        self._abs_brake_ceiling: float = 0.088
+        self._abs_phase: ABSPhase = ABSPhase.OFF
+        self._abs_low_decel_time: float = 0.0
 
     def reset(self) -> None:
         """Reset controller internal state."""
@@ -95,17 +147,30 @@ class LongitudinalController:
         self._speed_history.clear()
         self._sim_time = 0.0
         self._prev_speed = None
+        self._prev_inst_accel = 0.0
         self._inst_accel = 0.0
+        self._jerk_ema = 0.0
         self._estimated_accel = 0.0
         self._accel_throttle_cmd = 0.0
         self._reverse_throttle_cmd = 0.0
         self._dyn_brake_scale = 1.0
         self._high_torque_1st_gear = False
         self._high_gain_brake = False
+        self._in_high_gear = False
         self._standstill_accel_time = 0.0
+        self._saw_standstill_jitter = False
         self._low_speed_stall_time = 0.0
         self._recent_throttles.clear()
         self._recent_brakes.clear()
+        self._tc_1st_gain_scale = 1.0
+        self._shift_stage = ShiftStage.IDLE
+        self._shift_stage_frames = 0
+        self._shift_attempt = 0
+        self._shift_plateau_time = 0.0
+        self._shift_stm_exhausted = False
+        self._abs_brake_ceiling = 0.088
+        self._abs_phase = ABSPhase.OFF
+        self._abs_low_decel_time = 0.0
 
     def compute_target_speed_envelope(
         self,
@@ -157,12 +222,16 @@ class LongitudinalController:
         return max(0.0, min(v_limit, v_curve, v_follow, v_stop))
 
     def _update_accel_estimate(self, speed: float, dt: float) -> float:
-        """Estimate both instantaneous and sliding-window longitudinal acceleration."""
+        """Estimate instantaneous acceleration, longitudinal jerk (EMA), and sliding-window accel."""
         dt_eff = max(dt, 1e-3)
+        self._prev_inst_accel = self._inst_accel
         if self._prev_speed is not None:
-            self._inst_accel = clamp((speed - self._prev_speed) / dt_eff, -15.0, 15.0)
+            self._inst_accel = clamp((speed - self._prev_speed) / dt_eff, -20.0, 20.0)
+            raw_jerk = clamp((self._inst_accel - self._prev_inst_accel) / dt_eff, -120.0, 120.0)
+            self._jerk_ema = 0.55 * raw_jerk + 0.45 * self._jerk_ema
         else:
             self._inst_accel = 0.0
+            self._jerk_ema = 0.0
         self._prev_speed = speed
 
         self._sim_time += dt_eff
@@ -208,9 +277,17 @@ class LongitudinalController:
                 return LongitudinalState.HOLD
             return LongitudinalState.REVERSE
 
-        # Stay in HOLD once entered for a stop point until hold_duration completes or stop_distance clears
+        # Stay in HOLD once entered until hold_duration completes or target clears.
+        # For traffic stops behind a lead vehicle (stop_distance is None, v_target <= 0.25),
+        # keep HOLD latched so minor WheelCollider micro-bounces (-0.06 m/s) cannot chatter
+        # between HOLD (brake=0.35) and ACCEL (throttle>0).
         if self.state == LongitudinalState.HOLD:
-            if stop_distance is None or (stop_distance > self.cfg.precision_stop_enter_dist and v_target > 0.5):
+            if stop_distance is None:
+                if v_target > 0.25:
+                    self._hold_elapsed = 0.0
+                else:
+                    return LongitudinalState.HOLD
+            elif stop_distance > self.cfg.precision_stop_enter_dist and v_target > 0.5:
                 self._hold_elapsed = 0.0
             elif self._hold_elapsed < hold_duration or v_target <= 0.05:
                 return LongitudinalState.HOLD
@@ -226,7 +303,7 @@ class LongitudinalController:
         v_err = v_target - travel_speed
         if v_target <= 0.05 and abs_speed <= self.cfg.precision_stop_speed_tol:
             return LongitudinalState.HOLD
-        if v_err > self.cfg.cruise_band_mps or travel_speed < -0.05:
+        if v_err > self.cfg.cruise_band_mps or (travel_speed < -0.05 and v_target > 0.15):
             return LongitudinalState.ACCEL
         if v_err < -self.cfg.cruise_band_mps:
             return LongitudinalState.DECEL
@@ -294,61 +371,150 @@ class LongitudinalController:
         th_ff, br_ff = self._slope_feedforward(eff_slope)
         slope_scale = min(1.0, abs(math.sin(slope_rad)) / math.sin(math.radians(15.0)))
 
-        # Online plant-gain identification using 5-frame peak command history (immune to
-        # actuator/comm delay spikes after a guard cut; distinguishes MetaCar's ultra-high-torque
-        # 1st gear and ~35 m/s^2 hydraulic brakes from nominal sedan plants without affecting slopes).
+        # Online powertrain & hydraulic brake gain observers using 5-frame peak history
+        # (immune to 2-3 frame actuator lag; distinguishes MetaCar's ultra-high-torque 1st gear
+        # and ~35-40 m/s^2 hydraulic brakes from nominal sedan plants without affecting 15-deg slopes).
         peak_recent_th = max(self._recent_throttles) if self._recent_throttles else self._prev_throttle
         peak_recent_br = max(self._recent_brakes) if self._recent_brakes else self._prev_brake
         if (
             speed_pos < self.cfg.low_speed_gear_mps
             and th_ff < 0.05
             and 0.002 < peak_recent_th < 0.055
-            and self._inst_accel > 2.0
+            and self._inst_accel > 1.1
             and (self._inst_accel / peak_recent_th) > 45.0
         ):
             self._high_torque_1st_gear = True
         if (
-            speed_pos > 0.45
+            abs_speed > 0.35
             and br_ff < 0.05
             and th_ff < 0.05
             and 0.015 < peak_recent_br < 0.16
-            and (-self._inst_accel) > 2.2
+            and (-self._inst_accel) > 1.6
             and (-self._inst_accel) / peak_recent_br > 18.0
         ):
             self._high_gain_brake = True
 
-        # Smooth 1st-gear throttle ceiling for high-torque plants (with slow anti-stall escape).
-        # Stay in smooth 1st-gear mode up to 4.72 m/s (just below MetaCar's 4.78 m/s redline stall)
-        # so throttle never jumps early while still in 1st gear.
-        ht_1st_upper = 4.72 if self._high_torque_1st_gear else self.cfg.low_speed_gear_mps
-        ht_1st_flat = self._high_torque_1st_gear and speed_pos < ht_1st_upper and th_ff < 0.05
-        if ht_1st_flat and (v_target - travel_speed) > 0.5 and a_est < 0.35 and self._prev_throttle > 0.004:
+        # Gear-state observer for MetaCar (1st gear vs 2nd+ gear)
+        if reverse or self.state == LongitudinalState.HOLD or speed_pos < 3.0:
+            self._in_high_gear = False
+            self._shift_stm_exhausted = False
+            self._reset_shift_stm()
+        elif (
+            self._high_torque_1st_gear
+            and not self._in_high_gear
+            and speed_pos > 5.35
+            and a_est > 0.40
+            and 0.03 <= peak_recent_th <= 0.35
+        ):
+            self._in_high_gear = True
+            self._reset_shift_stm()
+
+        # Adaptive TC 1st-gear torque scale (learns down if 1st gear ever spikes > 3.6 m/s^2)
+        if self._high_torque_1st_gear and not self._in_high_gear and th_ff < 0.05:
+            if self._inst_accel > 3.6 and peak_recent_th > 0.003:
+                self._tc_1st_gain_scale = max(0.55, self._tc_1st_gain_scale * 0.88)
+            elif 0.3 <= self._inst_accel <= 1.8:
+                self._tc_1st_gain_scale = min(1.0, self._tc_1st_gain_scale + 0.03 * dt_eff)
+
+        # TC Shift Torque Management (STM) eligibility: wait until 1st gear actually reaches
+        # its ~4.80-5.13 m/s rev-limiter plateau before initiating pulsed 1st->2nd upshift.
+        # Allow TORQUE_CUT/VERIFY to finish cleanly down to 4.55 m/s; only require >= 4.79 m/s
+        # before/during KICK so 1st gear can never re-engage at 1.0 throttle!
+        in_post_kick = self._shift_stage in (ShiftStage.TORQUE_CUT, ShiftStage.VERIFY)
+        min_stm_v = 4.55 if in_post_kick else 4.79
+        stm_want_upshift = (
+            self._high_torque_1st_gear
+            and not self._in_high_gear
+            and not self._shift_stm_exhausted
+            and not reverse
+            and th_ff < 0.05
+            and self.state == LongitudinalState.ACCEL
+            and v_target > 5.10
+            and speed_pos >= min_stm_v
+        )
+        if (
+            stm_want_upshift
+            and self._shift_stage == ShiftStage.IDLE
+            and speed_pos >= 4.82
+            and a_est < 0.25
+            and self._inst_accel < 0.35
+        ):
+            self._shift_plateau_time += dt_eff
+            if self._shift_plateau_time >= 0.08:
+                self._shift_stage = ShiftStage.PROBE
+                self._shift_stage_frames = 0
+                self._shift_attempt = max(1, self._shift_attempt)
+        elif self._shift_stage == ShiftStage.IDLE:
+            self._shift_plateau_time = max(0.0, self._shift_plateau_time - 2.0 * dt_eff)
+
+        if not stm_want_upshift and self._shift_stage != ShiftStage.IDLE:
+            # Hard safety abort: never fire a 1.0 kickdown below 4.79 m/s where 1st gear could bite!
+            keep_attempt = self.state == LongitudinalState.ACCEL and v_target > 5.10 and not reverse
+            saved_attempt = self._shift_attempt if keep_attempt else 0
+            self._reset_shift_stm()
+            self._shift_attempt = saved_attempt
+
+        # Stay in smooth TC 1st-gear mode all the way through 1st-gear pull (even 4.72..5.15 m/s)
+        # until STM or high-gear takes over -> prevents premature 0.022->0.079 jump while in 1st gear!
+        ht_1st_flat = (
+            self._high_torque_1st_gear
+            and not self._in_high_gear
+            and th_ff < 0.05
+            and (
+                speed_pos < 4.72
+                or (self._shift_stage == ShiftStage.IDLE and not self._shift_stm_exhausted)
+            )
+        )
+
+        # TC Anti-Clutch-Slam Spool-Up Torque Ceiling (1st gear):
+        # When clutch is spooling up from idle (a < 0.28), hold a low ceiling so clutch engagement
+        # never slams > 4.0 m/s^2; once coupled (a >= 0.28), schedule torque smoothly by speed.
+        clutch_coupled = (self._inst_accel >= 0.28) or (a_est >= 0.28)
+        if ht_1st_flat and speed_pos < 4.65 and (v_target - travel_speed) > 0.5 and a_est < 0.30 and self._prev_throttle > 0.004:
             self._low_speed_stall_time += dt_eff
         else:
             self._low_speed_stall_time = max(0.0, self._low_speed_stall_time - 2.0 * dt_eff)
-        if speed_pos < 1.3:
-            base_1st_cap = 0.0075
-        elif speed_pos < 2.6:
-            base_1st_cap = 0.0125
+        if not clutch_coupled:
+            if speed_pos < 1.2:
+                base_1st_cap = 0.0068
+            elif speed_pos < 2.4:
+                base_1st_cap = 0.0082
+            else:
+                base_1st_cap = 0.0135
         else:
-            base_1st_cap = 0.022
-        cap_1st_ht = min(0.060, base_1st_cap + 0.025 * max(0.0, self._low_speed_stall_time - 0.50))
+            if speed_pos < 1.2:
+                base_1st_cap = 0.0082
+            elif speed_pos < 2.4:
+                base_1st_cap = 0.0115
+            else:
+                base_1st_cap = 0.0220
+        base_1st_cap *= self._tc_1st_gain_scale
+        cap_1st_ht = min(0.045, base_1st_cap + 0.018 * max(0.0, self._low_speed_stall_time - 0.85))
 
-        # Adaptive flat-ground standstill soft-launch timer (prevents MetaCar spawn-delay windup
-        # from 0.01 -> 0.084 while still breaking static friction smoothly on nominal sedan plants).
-        if self.state == LongitudinalState.ACCEL and th_ff < 0.05 and 0.0 <= travel_speed < 0.05 and v_target > 0.15:
+        # TC Standstill Launch Control timer (ignores tiny -0.002 m/s WheelCollider micro-jitter!).
+        if (
+            self.state == LongitudinalState.ACCEL
+            and th_ff < 0.05
+            and -0.04 <= travel_speed < 0.05
+            and v_target > 0.15
+        ):
             self._standstill_accel_time += dt_eff
+            if travel_speed < -0.0005:
+                self._saw_standstill_jitter = True
         else:
             self._standstill_accel_time = 0.0
+            if speed_pos >= 0.20:
+                self._saw_standstill_jitter = False
 
-        # Preemptive 1st->2nd gear upshift snap: when MetaCar finally shifts at v ~ 4.8 m/s
-        # after pushing throttle >= 0.45, immediately drop integrator so 2nd gear doesn't surge.
+        # Preemptive 1st->2nd gear upshift snap (fallback protection if STM is exhausted):
         upshift_caught = (
             self._high_torque_1st_gear
+            and not self._in_high_gear
+            and self._shift_stage == ShiftStage.IDLE
             and th_ff < 0.05
             and 4.60 <= speed_pos <= 6.2
             and peak_recent_th >= 0.45
-            and (self._inst_accel > 1.8 or (speed_pos > 5.05 and self._inst_accel > 1.0))
+            and (self._inst_accel > 0.45 or (speed_pos > 5.05 and self._inst_accel > 0.35))
         )
         if upshift_caught:
             self._accel_throttle_cmd = min(self._accel_throttle_cmd, 0.05)
@@ -356,63 +522,87 @@ class LongitudinalController:
         raw_throttle = 0.0
         raw_brake = 0.0
         gear = GearMode.REVERSE if reverse else GearMode.DRIVE
+        stm_direct_throttle: float | None = None
 
         if self.state == LongitudinalState.ACCEL:
             self._cruise_integral = 0.0
             self._hold_elapsed = 0.0
             self._reverse_throttle_cmd = 0.0
             v_err = v_target - travel_speed
-            # Closed-loop acceleration tracking: adapts smoothly across MetaCar's high-torque
-            # 1st gear (< 4.6 m/s) and higher gears (>= 4.6 m/s) without getting stuck at low speed.
-            a_des = clamp(0.65 * v_err, 0.5, min(2.4, self._guard_start))
-            a_meas = max(a_est, 0.85 * self._inst_accel) if self._inst_accel > 0.0 else a_est
-            a_err = a_des - a_meas
 
-            if travel_speed < 0.0:
-                # Active rollback recovery on uphill slope: immediately arrest rollback with sufficient throttle
-                ki_a = 0.25
-                th_cap = self.cfg.accel_throttle_max
-                self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.06)
-            elif th_ff < 0.05 and speed_pos < 0.05:
-                # Two-stage flat standstill soft-launch:
-                # - 0.00..0.28 s: hold <= 0.0085
-                # - 0.28..0.60 s: ultra-gentle +0.015/s creep (0.0085 -> 0.0133) so MetaCar breaks
-                #   static friction at ~0.011-0.013 (< 4.8 m/s^2) instead of overshooting to 0.023
-                # - > 0.60 s: +0.28/s ramp for nominal sedan plants with higher static friction
-                ki_a = 0.09
-                t_st = self._standstill_accel_time
-                if t_st <= 0.28:
-                    th_cap = 0.0085
-                elif t_st <= 0.60:
-                    th_cap = 0.0085 + 0.015 * (t_st - 0.28)
+            if self._shift_stage != ShiftStage.IDLE:
+                stm_direct_throttle = self._step_shift_stm(speed_pos, a_est)
+                raw_throttle = stm_direct_throttle
+            else:
+                # Closed-loop acceleration tracking across 1st gear and higher gears
+                a_des = clamp(0.65 * v_err, 0.5, min(2.45, self._guard_start + 0.25))
+                a_meas = max(a_est, 0.85 * self._inst_accel) if self._inst_accel > 0.0 else a_est
+                a_err = a_des - a_meas
+
+                rollback_active = (travel_speed < -0.04) or (th_ff >= 0.05 and travel_speed < -0.015)
+                # Detect brisk launch on tiny throttle BEFORE _high_torque_1st_gear latches so
+                # frame 27-28 never jumps from 0.0068 -> 0.017 right as v crosses 0.05 m/s!
+                soft_launch_followthrough = (
+                    th_ff < 0.05
+                    and not self._high_torque_1st_gear
+                    and 0.05 <= speed_pos < 0.85
+                    and peak_recent_th < 0.018
+                    and self._inst_accel > 0.25
+                )
+
+                if rollback_active:
+                    # Active rollback recovery on uphill slope: arrest rollback promptly
+                    ki_a = 0.25
+                    th_cap = self.cfg.accel_throttle_max
+                    self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.06)
+                elif th_ff < 0.05 and speed_pos < 0.05:
+                    # TC Launch Control (LC):
+                    # - On MetaCar (detected via signed standstill jitter or _high_torque_1st_gear),
+                    #   hold <= 0.0068 across the full ~0.83 s spawn hold + ~0.35 s clutch spool-up.
+                    # - On nominal sedan plants (no jitter, monotonic launch), release smoothly after
+                    #   0.55 s so 0-57 km/h and overtaking keep full responsiveness.
+                    ki_a = 0.08
+                    t_st = self._standstill_accel_time
+                    metacar_launch = self._high_torque_1st_gear or self._saw_standstill_jitter
+                    if metacar_launch:
+                        if t_st <= 1.25:
+                            th_cap = 0.0068
+                        elif t_st <= 1.55:
+                            th_cap = 0.0068 + 0.012 * (t_st - 1.25)
+                        else:
+                            th_cap = min(self.cfg.accel_throttle_max, 0.0104 + 0.30 * (t_st - 1.55))
+                    else:
+                        if t_st <= 0.28:
+                            th_cap = 0.0068
+                        elif t_st <= 0.55:
+                            th_cap = 0.0068 + 0.015 * (t_st - 0.28)
+                        else:
+                            th_cap = min(self.cfg.accel_throttle_max, 0.0109 + 0.35 * (t_st - 0.55))
+                elif soft_launch_followthrough:
+                    ki_a = 0.05 if a_err >= 0.0 else 0.22
+                    th_cap = 0.0068
+                elif ht_1st_flat:
+                    ki_a = 0.045 if a_err >= 0.0 else 0.24
+                    th_cap = cap_1st_ht
+                elif speed_pos < self.cfg.low_speed_gear_mps and not self._in_high_gear:
+                    ki_a = 0.14 if a_err >= 0.0 else 0.22
+                    th_cap = self.cfg.accel_throttle_max
                 else:
-                    th_cap = min(self.cfg.accel_throttle_max, 0.0133 + 0.28 * (t_st - 0.60))
-            elif ht_1st_flat:
-                ki_a = 0.05 if a_err >= 0.0 else 0.24
-                th_cap = cap_1st_ht
-            elif speed_pos < self.cfg.low_speed_gear_mps:
-                # Closed-loop 1st-gear integration adapts cleanly to both MetaCar's high-torque
-                # 1st gear and nominal sedan plants without hard-stalling acceleration.
-                ki_a = 0.14 if a_err >= 0.0 else 0.22
-                th_cap = self.cfg.accel_throttle_max
-            else:
-                # Above 1st-gear band (>= 4.6 m/s): ramp decisively up to 1.0 if accel stalls near gear shift
-                ki_a = 0.38 if (a_err >= 0.0 and a_est < 0.8) else (0.28 if a_err >= 0.0 else 0.28)
-                th_cap = self.cfg.accel_throttle_max
+                    # 2nd+ gear or nominal high-speed acceleration
+                    ki_a = 0.38 if (a_err >= 0.0 and a_est < 0.8 and not self._in_high_gear) else 0.26
+                    th_cap = self.cfg.accel_throttle_max
 
-            self._accel_throttle_cmd = clamp(
-                self._accel_throttle_cmd + ki_a * a_err * dt_eff,
-                0.0,
-                th_cap,
-            )
-            # Cap uphill feedforward in ACCEL to 15-deg nominal gravity compensation (0.36) so
-            # standstill uphill starts never roll back while avoiding extreme > 5 m/s^2 launches.
-            eff_th_ff = min(th_ff, 0.36)
-            net = self._accel_throttle_cmd + eff_th_ff - br_ff
-            if net >= 0.0:
-                raw_throttle = clamp(net, 0.0, th_cap if th_ff < 0.05 else self.cfg.accel_throttle_max)
-            else:
-                raw_brake = clamp(-net, 0.0, self.cfg.decel_brake_max)
+                self._accel_throttle_cmd = clamp(
+                    self._accel_throttle_cmd + ki_a * a_err * dt_eff,
+                    0.0,
+                    th_cap,
+                )
+                eff_th_ff = min(th_ff, 0.36)
+                net = self._accel_throttle_cmd + eff_th_ff - br_ff
+                if net >= 0.0:
+                    raw_throttle = clamp(net, 0.0, th_cap if th_ff < 0.05 else self.cfg.accel_throttle_max)
+                else:
+                    raw_brake = clamp(-net, 0.0, self.cfg.decel_brake_max)
 
         elif self.state == LongitudinalState.CRUISE:
             self._hold_elapsed = 0.0
@@ -507,8 +697,11 @@ class LongitudinalController:
                 travel_speed > v_des + (0.45 if th_ff >= 0.05 else 0.02)
             ):
                 self._accel_throttle_cmd = 0.0
-                if d_rem <= self.cfg.precision_stop_tol and abs_speed <= 0.15:
+                if d_rem <= self.cfg.precision_stop_tol and abs_speed <= (
+                    0.15 if abs(slope_rad) > math.radians(5.0) else 0.10
+                ):
                     # Arrived within tolerance at standstill -> lock PARKING immediately
+                    # (flat-ground threshold 0.10 m/s keeps 1-frame lockup <= 3.0 m/s^2)
                     gear = GearMode.PARKING
                     raw_brake = 1.0
                     raw_throttle = 0.0
@@ -620,8 +813,14 @@ class LongitudinalController:
                 a_meas_rev = max(a_est, self._inst_accel) if self._inst_accel > 0.0 else a_est
                 a_err_rev = a_des_rev - a_meas_rev
                 ht_rev_flat = self._high_torque_1st_gear and th_ff < 0.05
-                rev_cap = min(self.cfg.reverse_throttle_max, 0.024 + 0.025 * max(0.0, self._low_speed_stall_time - 0.50)) if ht_rev_flat else self.cfg.reverse_throttle_max
-                ki_rev = (0.05 if a_err_rev >= 0.0 else 0.24) if ht_rev_flat else (0.10 if a_err_rev >= 0.0 else 0.22)
+                # Anti-clutch-slam spool-up ceiling in REVERSE (prevents -4.65/-5.18 m/s^2 reverse bite)
+                rev_base = (0.012 if not clutch_coupled else 0.0165) * self._tc_1st_gain_scale
+                rev_cap = (
+                    min(self.cfg.reverse_throttle_max, rev_base + 0.018 * max(0.0, self._low_speed_stall_time - 0.85))
+                    if ht_rev_flat
+                    else self.cfg.reverse_throttle_max
+                )
+                ki_rev = (0.045 if a_err_rev >= 0.0 else 0.24) if ht_rev_flat else (0.10 if a_err_rev >= 0.0 else 0.22)
                 self._reverse_throttle_cmd = clamp(
                     self._reverse_throttle_cmd + ki_rev * a_err_rev * dt_eff,
                     0.0,
@@ -643,48 +842,92 @@ class LongitudinalController:
                     self.cfg.stop_brake_max,
                 )
 
-        # Ensure raw commands are mutually exclusive before guardrails
+        # Ensure raw commands are mutually exclusive before TC/ABS supervision
         if raw_brake > 0.0:
             raw_throttle = 0.0
 
-        # Smooth moving brake cap on MetaCar's ultra-sensitive (~35-40 m/s^2) hydraulic brake system
-        # (never applied on steep downhill br_ff >= 0.05, HOLD/PARKING, or near-standstill <= 0.30 m/s).
+        # Identify whether flat-ground high-gain MetaCar ABS modulation applies
+        # (never restricts steep downhill br_ff >= 0.05, HOLD/PARKING, or near-standstill <= 0.28 m/s).
         metacar_brake_mode = (
             (self._high_gain_brake or self._high_torque_1st_gear)
-            and abs_speed > 0.30
+            and abs_speed > 0.28
             and br_ff < 0.05
             and self.state != LongitudinalState.HOLD
             and gear != GearMode.PARKING
         )
-        if metacar_brake_mode and raw_brake > 0.0:
-            urgent_stop = stop_distance is not None and stop_distance < 0.35 and speed_pos > 0.55
-            hg_brake_cap = 0.15 if urgent_stop else 0.105
-            raw_brake = min(raw_brake, hg_brake_cap)
+        urgent_stop = stop_distance is not None and stop_distance < 0.30 and speed_pos > 0.55
 
-        # Guardrail (a): Instantaneous + sliding-window acceleration feedback derating + adaptive cap
-        # Skip brake derating when actively locking standstill in HOLD/PARKING (especially on steep slopes!)
+        # Supervisory Layer (a): TC (Traction Control) + ABS (3-Phase Hydraulic Modulation)
+        tc_active = False
+        abs_phase = ABSPhase.OFF
+        stm_bypass_slew = False
         if gear == GearMode.PARKING:
             throttle_guarded, brake_guarded, th_cut, br_cut = 0.0, raw_brake, False, False
+        elif stm_direct_throttle is not None and self._shift_stage in (
+            ShiftStage.KICK,
+            ShiftStage.TORQUE_CUT,
+            ShiftStage.VERIFY,
+        ):
+            # STM directly shapes kickdown trigger, immediate pre-engagement torque cut,
+            # and crisp rev-matched 2nd-gear probe (with TC still guarding VERIFY).
+            if self._shift_stage == ShiftStage.VERIFY:
+                throttle_guarded, th_cut, tc_active = self._apply_tc_supervision(
+                    stm_direct_throttle,
+                    a_est,
+                    self._inst_accel,
+                    speed_pos,
+                    ht_1st_flat=False,
+                    is_flat=True,
+                )
+                brake_guarded, br_cut = 0.0, False
+                stm_bypass_slew = not th_cut
+            else:
+                throttle_guarded = stm_direct_throttle
+                brake_guarded = 0.0
+                th_cut = self._shift_stage == ShiftStage.TORQUE_CUT
+                br_cut = False
+                tc_active = True
+                stm_bypass_slew = True
         elif upshift_caught:
-            # 1st->2nd gear upshift just bit: cut throttle to 0 immediately on this frame!
+            # Fallback upshift snap: cut throttle to 0 immediately on this frame!
             throttle_guarded, brake_guarded, th_cut, br_cut = 0.0, raw_brake, True, False
+            tc_active = True
         else:
-            throttle_guarded, brake_guarded, th_cut, br_cut = self._apply_accel_guard(
-                raw_throttle, raw_brake, a_est, self._inst_accel, abs_speed, dt_eff
+            throttle_guarded, th_cut, tc_active = self._apply_tc_supervision(
+                raw_throttle,
+                a_est,
+                self._inst_accel,
+                speed_pos,
+                ht_1st_flat=ht_1st_flat,
+                is_flat=(th_ff < 0.05),
             )
+            brake_guarded, br_cut, abs_phase = self._apply_abs_supervision(
+                raw_brake,
+                a_est,
+                self._inst_accel,
+                abs_speed,
+                dt_eff,
+                metacar_brake_mode=metacar_brake_mode,
+                urgent_stop=urgent_stop,
+            )
+        self._abs_phase = abs_phase
 
-        # Guardrail (b): Per-step slew-rate limiter with strict throttle/brake mutual exclusion
+        # Supervisory Layer (b): Per-step slew-rate limiter with strict throttle/brake mutual exclusion
         if gear == GearMode.PARKING or (self.state == LongitudinalState.HOLD and abs_speed <= 0.12):
-            # Firm standstill hold in PARKING gear once stopped
+            # Firm standstill hold in PARKING / HOLD once stopped
             throttle = 0.0
             brake = max(brake_guarded, self._prev_brake)
+        elif stm_bypass_slew:
+            throttle = throttle_guarded
+            brake = 0.0
         elif brake_guarded > 0.0 or br_cut:
-            # Braking (including instant zero-cut when br_cut reduced brake_guarded to 0.0!)
+            # Braking (including instant zero-cut when ABS enters RELEASE phase!)
             throttle = 0.0
-            eff_br_slew_up = 0.45 if metacar_brake_mode else self.cfg.brake_slew_up
-            if br_cut:
-                # Allow immediate brake reduction (all the way to 0.0) when deceleration exceeds guard
-                brake = min(brake_guarded, self._prev_brake + eff_br_slew_up * dt_eff)
+            eff_br_slew_up = 0.36 if metacar_brake_mode else self.cfg.brake_slew_up
+            if br_cut or abs_phase == ABSPhase.HOLD:
+                # ABS RELEASE drops instantly; ABS HOLD freezes pressure against hydraulic lag
+                max_br = self._prev_brake if abs_phase == ABSPhase.HOLD else (self._prev_brake + eff_br_slew_up * dt_eff)
+                brake = min(brake_guarded, max_br)
             else:
                 brake = clamp(
                     brake_guarded,
@@ -692,28 +935,27 @@ class LongitudinalController:
                     self._prev_brake + eff_br_slew_up * dt_eff,
                 )
         elif throttle_guarded > 0.0 or th_cut:
-            # Accelerating (including instant zero-cut when th_cut reduced throttle_guarded to 0.0!)
+            # Accelerating (including instant cut/feather when TC intervenes!)
             brake = 0.0
             if self.state == LongitudinalState.PRECISION_STOP:
                 if th_ff >= 0.05:
                     eff_slew_up = 1.15 if (a_est < -0.20 or travel_speed < 0.0) else 0.45
                 else:
-                    eff_slew_up = 0.07 if ht_1st_flat else 0.25
+                    eff_slew_up = 0.06 if ht_1st_flat else 0.25
             elif (
-                speed_pos < self.cfg.low_speed_gear_mps
+                (ht_1st_flat or (speed_pos < self.cfg.low_speed_gear_mps and not self._in_high_gear))
                 and th_ff < 0.05
                 and self.state in (LongitudinalState.ACCEL, LongitudinalState.CRUISE, LongitudinalState.REVERSE)
             ):
-                eff_slew_up = 0.06 if self._high_torque_1st_gear else self.cfg.low_speed_slew_up
+                eff_slew_up = 0.055 if self._high_torque_1st_gear else self.cfg.low_speed_slew_up
             else:
                 eff_slew_up = self.cfg.throttle_slew_up
 
             if th_cut:
-                # Allow immediate throttle cut (all the way to 0.0) when acceleration exceeds guard
+                # Allow immediate TC throttle cut/feather down to target (including 0.0)
                 throttle = min(throttle_guarded, self._prev_throttle + eff_slew_up * dt_eff)
             else:
-                # Never jump straight to full th_ff during PRECISION_STOP (prevents uphill creep lunge);
-                # allow gravity-matching base floor only when launching uphill from standstill in ACCEL.
+                # Allow gravity-matching base floor only when launching uphill from standstill in ACCEL.
                 slew_base = (
                     max(self._prev_throttle, min(th_ff, 0.36))
                     if (th_ff > 0.05 and self.state == LongitudinalState.ACCEL and travel_speed < 0.25)
@@ -757,7 +999,205 @@ class LongitudinalController:
             estimated_accel=a_est,
             hold_elapsed=self._hold_elapsed,
             hold_complete=self._hold_elapsed >= hold_dur,
+            tc_active=tc_active,
+            abs_phase=abs_phase,
+            shift_stage=self._shift_stage,
         )
+
+    def _reset_shift_stm(self) -> None:
+        """Reset Shift Torque Management (STM) state machine."""
+        self._shift_stage = ShiftStage.IDLE
+        self._shift_stage_frames = 0
+        self._shift_attempt = 0
+        self._shift_plateau_time = 0.0
+
+    def _step_shift_stm(self, speed_pos: float, a_est: float) -> float:
+        """Advance TC Shift Torque Management (STM) for low-shock 1st->2nd upshift.
+
+        MetaCar logs prove that 1st->2nd upshift initiates when `act_throttle >= 0.985` on
+        the 1st-gear rev-limiter plateau (~4.78-5.13 m/s), followed by a 3-frame (~0.10 s)
+        engagement delay. Sending a brief kickdown pulse (1 -> 2 -> 3 frames) and cutting
+        throttle to 0.0 BEFORE 2nd gear locks in eliminates the +11..+15 m/s^2 clutch-drop shock.
+        """
+        self._shift_stage_frames += 1
+
+        if self._shift_stage == ShiftStage.PROBE:
+            # 1-frame rev-limiter verification with gentle 0.045 probe
+            if self._inst_accel >= 0.45:
+                self._reset_shift_stm()
+                return 0.022
+            if self._shift_stage_frames >= 1:
+                self._shift_stage = ShiftStage.KICK
+                self._shift_stage_frames = 0
+            return 0.045
+
+        if self._shift_stage == ShiftStage.KICK:
+            # Hard safety abort if speed fell too close to 1st-gear re-engagement OR 2nd gear bit early
+            if speed_pos < 4.79 or self._inst_accel > 0.40:
+                self._shift_stage = ShiftStage.TORQUE_CUT
+                self._shift_stage_frames = 0
+                self._accel_throttle_cmd = 0.05
+                return 0.0
+            # Escalate pulse width cleanly across attempts (1 -> 2 -> 3 frames) while v >= 4.79 m/s
+            pulse_len = min(self._shift_attempt, 3)
+            if self._shift_stage_frames >= pulse_len:
+                self._shift_stage = ShiftStage.TORQUE_CUT
+                self._shift_stage_frames = 0
+                self._accel_throttle_cmd = 0.05
+            return 1.0
+
+        if self._shift_stage == ShiftStage.TORQUE_CUT:
+            # Cut torque to 0.0 across the full 4-frame shift engagement + pipeline window
+            self._accel_throttle_cmd = 0.05
+            if self._shift_stage_frames >= 4 and self._inst_accel < 2.2:
+                if speed_pos > 5.20 and self._inst_accel > 0.35:
+                    self._in_high_gear = True
+                    self._accel_throttle_cmd = 0.075
+                    self._reset_shift_stm()
+                    return 0.075
+                self._shift_stage = ShiftStage.VERIFY
+                self._shift_stage_frames = 0
+            return 0.0
+
+        if self._shift_stage == ShiftStage.VERIFY:
+            # Crisp rev-matched 2nd-gear probe (0.085 gives ~1.1-1.4 m/s^2 in 2nd gear, ~-0.18 in 1st).
+            # Wait 5 full frames so 2-3 frame actuator/telemetry lag always settles before escalating!
+            if (self._inst_accel > 0.45 and speed_pos > 4.78) or (speed_pos > 5.18 and a_est > 0.30):
+                self._in_high_gear = True
+                self._accel_throttle_cmd = 0.085
+                self._reset_shift_stm()
+                return 0.085
+            if self._shift_stage_frames >= 5:
+                if self._shift_attempt < 3:
+                    self._shift_attempt += 1
+                    self._shift_stage = ShiftStage.KICK
+                    self._shift_stage_frames = 0
+                else:
+                    # Escalate to standard ramp fallback so vehicle can never deadlock at 4.78 m/s
+                    self._shift_stm_exhausted = True
+                    self._reset_shift_stm()
+                return 0.085
+            return 0.085
+
+        return 0.0
+
+    def _apply_tc_supervision(
+        self,
+        throttle: float,
+        a_est: float,
+        a_inst: float,
+        speed: float,
+        ht_1st_flat: bool = False,
+        is_flat: bool = True,
+    ) -> tuple[float, bool, bool]:
+        """Traction Control (TC): jerk-predictive torque limiting and smooth clutch-safe feathering."""
+        if throttle <= 0.0:
+            return 0.0, False, False
+
+        tc_start = self._guard_start
+        tc_hard = self._guard_hard
+        span = max(tc_hard - tc_start, 0.4)
+
+        # Jerk-predictive lead compensates MetaCar's 2-3 frame actuator-to-accel delay when
+        # acceleration is actively surging (ignored during steady-state cruise/accel).
+        a_pos_inst = max(0.0, a_inst)
+        jerk_thresh = 4.0 if (ht_1st_flat and is_flat) else 8.0
+        jerk_lead = (
+            clamp(0.052 * self._jerk_ema, 0.0, 2.0)
+            if (a_inst > self._prev_inst_accel and self._jerk_ema > jerk_thresh and a_pos_inst > 0.55)
+            else 0.0
+        )
+        a_pos_pred = a_pos_inst + jerk_lead
+        if ht_1st_flat and is_flat:
+            a_pos_eff = max(a_est, a_pos_inst, 0.92 * a_pos_pred)
+        else:
+            a_pos_eff = max(a_est, 0.85 * a_pos_inst, 0.80 * a_pos_pred)
+
+        if a_pos_eff <= tc_start:
+            return throttle, False, False
+
+        scale = clamp(1.0 - (a_pos_eff - tc_start) / span, 0.0, 1.0)
+        feathered = min(throttle * scale, self._prev_throttle * scale if self._prev_throttle > 0.0 else throttle * scale)
+
+        # Anti-clutch-slam smooth feathering: in 1st gear during moderate overshoot (< 2.8 m/s^2),
+        # preserve a tiny keep-alive floor so the clutch doesn't fully disengage and cause a
+        # secondary spool-up slam; above 2.8 m/s^2 (or predicted >= 3.4), hard-cut to 0.0!
+        hard_cut = (a_pos_inst >= 2.8) or (a_pos_pred >= 3.4) or (a_est >= 2.8) or (scale <= 0.0)
+        if ht_1st_flat and speed > 0.45 and not hard_cut:
+            feathered = max(feathered, min(throttle, 0.0025))
+        elif hard_cut and scale <= 0.05:
+            feathered = 0.0
+
+        self._accel_throttle_cmd = min(self._accel_throttle_cmd, feathered)
+        self._reverse_throttle_cmd = min(self._reverse_throttle_cmd, feathered)
+        return feathered, True, True
+
+    def _apply_abs_supervision(
+        self,
+        brake: float,
+        a_est: float,
+        a_inst: float,
+        speed: float,
+        dt: float,
+        metacar_brake_mode: bool = False,
+        urgent_stop: bool = False,
+    ) -> tuple[float, bool, ABSPhase]:
+        """Anti-lock Braking System (ABS): adaptive brake limit + Bosch 3-phase APPLY/HOLD/RELEASE."""
+        if brake <= 0.0:
+            self._abs_low_decel_time = 0.0
+            return 0.0, False, ABSPhase.OFF
+
+        if speed <= 0.25:
+            return brake, False, ABSPhase.APPLY
+
+        d_inst = max(0.0, -a_inst)
+        d_est = max(0.0, -a_est)
+        decel_jerk_lead = (
+            clamp(0.052 * (-self._jerk_ema), 0.0, 2.0)
+            if (a_inst < self._prev_inst_accel and (-self._jerk_ema) > 4.0 and d_inst > 0.6)
+            else 0.0
+        )
+        d_pred = d_inst + decel_jerk_lead
+        d_eff = max(d_est, d_inst, 0.90 * d_pred)
+
+        # Adaptive brake pressure ceiling (analogous to ABS road-friction mu estimation)
+        if metacar_brake_mode:
+            if d_inst > 3.1 and self._prev_brake > 0.03:
+                self._abs_brake_ceiling = max(0.058, self._abs_brake_ceiling * 0.90)
+                self._abs_low_decel_time = 0.0
+            elif d_inst < 1.6 and self._prev_brake >= self._abs_brake_ceiling * 0.92:
+                self._abs_low_decel_time += dt
+                if self._abs_low_decel_time >= 0.15:
+                    self._abs_brake_ceiling = min(0.105, self._abs_brake_ceiling + 0.03 * dt)
+            else:
+                self._abs_low_decel_time = 0.0
+
+            eff_ceiling = min(0.115, self._abs_brake_ceiling * 1.25) if urgent_stop else self._abs_brake_ceiling
+            brake = min(brake, eff_ceiling)
+
+        if d_inst > self._guard_hard and self._prev_brake > 0.05 and speed > 0.35:
+            self._dyn_brake_scale = max(0.35, self._dyn_brake_scale * 0.85)
+        elif d_eff < self._guard_start * 0.65:
+            self._dyn_brake_scale = min(1.0, self._dyn_brake_scale + 0.05 * dt)
+
+        brake *= self._dyn_brake_scale
+
+        # Bosch 3-phase hydraulic modulation: RELEASE -> HOLD -> APPLY
+        rel_start = 2.45 if metacar_brake_mode else self._guard_start
+        rel_hard = 3.35 if metacar_brake_mode else self._guard_hard
+        span = max(rel_hard - rel_start, 0.35)
+
+        if d_eff > rel_start:
+            # RELEASE phase: immediately dump hydraulic pressure to arrest deceleration overshoot
+            scale = clamp(1.0 - (d_eff - rel_start) / span, 0.0, 1.0)
+            brake = min(brake * scale, self._prev_brake * scale if self._prev_brake > 0.0 else brake * scale)
+            return brake, True, ABSPhase.RELEASE
+
+        if (metacar_brake_mode or d_pred >= 2.2) and (d_inst >= 1.45 or d_pred >= 2.15) and self._prev_brake > 0.01:
+            # HOLD phase: freeze pressure so 3-frame hydraulic line lag settles without overshooting
+            return min(brake, self._prev_brake), False, ABSPhase.HOLD
+
+        return brake, False, ABSPhase.APPLY
 
     def _apply_accel_guard(
         self,
@@ -768,35 +1208,7 @@ class LongitudinalController:
         speed: float,
         dt: float,
     ) -> tuple[float, float, bool, bool]:
-        """Derate throttle/brake using both instantaneous and windowed accel + brake adaptive cap."""
-        span = max(self._guard_hard - self._guard_start, 0.3)
-        # Weight windowed accel fully and damp single-frame instantaneous jitter slightly so
-        # transient 1-frame velocity noise near 4.8-5.2 m/s does not needlessly zero throttle,
-        # while genuine > 4.2 m/s^2 acceleration spikes are still aggressively cut below 5.0 m/s^2.
-        a_pos = max(a_est, 0.85 * a_inst)
-        a_neg = max(-a_est, -a_inst)
-
-        if a_neg > self._guard_hard and self._prev_brake > 0.05 and speed > 0.35:
-            self._dyn_brake_scale = max(0.35, self._dyn_brake_scale * 0.85)
-        elif a_neg < self._guard_start * 0.65:
-            self._dyn_brake_scale = min(1.0, self._dyn_brake_scale + 0.05 * dt)
-
-        if speed > 0.25:
-            brake *= self._dyn_brake_scale
-
-        th_cut = False
-        br_cut = False
-
-        if a_pos > self._guard_start and throttle > 0.0:
-            scale = clamp(1.0 - (a_pos - self._guard_start) / span, 0.0, 1.0)
-            throttle = min(throttle * scale, self._prev_throttle * scale)
-            self._accel_throttle_cmd = min(self._accel_throttle_cmd, throttle)
-            self._reverse_throttle_cmd = min(self._reverse_throttle_cmd, throttle)
-            th_cut = True
-
-        if a_neg > self._guard_start and brake > 0.0 and speed > 0.25:
-            scale = clamp(1.0 - (a_neg - self._guard_start) / span, 0.0, 1.0)
-            brake = min(brake * scale, self._prev_brake * scale)
-            br_cut = True
-
-        return throttle, brake, th_cut, br_cut
+        """Backward-compatible wrapper combining TC and ABS supervisory guards."""
+        th_out, th_cut, _ = self._apply_tc_supervision(throttle, a_est, a_inst, speed)
+        br_out, br_cut, _ = self._apply_abs_supervision(brake, a_est, a_inst, speed, dt)
+        return th_out, br_out, th_cut, br_cut

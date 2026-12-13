@@ -284,8 +284,9 @@ class SingleVehicleRunner:
                             d_ego = math.hypot(float(o.pos_x) - float(pose.pos_x), float(o.pos_y) - float(pose.pos_y))
                             if tname == "PARKING_SLOT" or d_ego <= 45.0:
                                 slot_lines.append(
-                                    f"{tname}#{o.id}@({float(o.pos_x):.2f},{float(o.pos_y):.2f},oz={float(o.ori_z):.1f},"
-                                    f"L={float(o.length):.1f},W={float(o.width):.1f},info={o.extra_info or ''})"
+                                    f"{tname}#{o.id}@({float(o.pos_x):.2f},{float(o.pos_y):.2f},z={float(o.pos_z):.1f},"
+                                    f"oz={float(o.ori_z):.1f},L={float(o.length):.1f},W={float(o.width):.1f},"
+                                    f"H={float(o.height):.1f},info={o.extra_info or ''})"
                                 )
                     if slot_lines:
                         dumped_slot_obs = True
