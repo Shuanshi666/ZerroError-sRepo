@@ -2380,6 +2380,7 @@ class TestRegressionFixes(unittest.TestCase):
             x, y, oz, v = -5.59, 39.27, 90.0, 0.0
             min_y_red = 999.0
             cross_after_green = -1.0
+            exit_box_after_green = -1.0
             had_park = False
             spool_rl = 0
             fw_rl = 0.0
@@ -2437,14 +2438,99 @@ class TestRegressionFixes(unittest.TestCase):
                     min_y_red = min(min_y_red, y)
                 if cross_after_green < 0.0 and y < 20.0:
                     cross_after_green = t - 15.9
+                if exit_box_after_green < 0.0 and y < -22.5:
+                    exit_box_after_green = t - 15.9
                 if y <= -29.0:
                     break
             self.assertGreater(min_y_red, 20.0, f"[{tag}] Entered blocked/red intersection! min_y={min_y_red:.2f}")
             self.assertGreater(cross_after_green, 0.0, f"[{tag}] Stalled forever at green light! y={y:.2f}")
-            self.assertLess(cross_after_green, 6.0, f"[{tag}] Re-launch too slow: crossed after {cross_after_green:.2f}s of green")
+            self.assertLess(cross_after_green, 4.0, f"[{tag}] Re-launch too slow: crossed after {cross_after_green:.2f}s of green")
+            self.assertGreater(exit_box_after_green, 0.0, f"[{tag}] Did not exit intersection box y<-22.5")
+            self.assertLess(exit_box_after_green, 9.5, f"[{tag}] Caught by RED inside intersection! exit={exit_box_after_green:.2f}s >= 9.5s")
             self.assertLessEqual(y, -28.5, f"[{tag}] Did not reach endpoint! y={y:.2f}")
             self.assertEqual(st["bad_kick_g2"], 0, f"[{tag}] Fired kickdown into 2nd gear!")
             self.assertLess(max_a, 4.5, f"[{tag}] Peak |a|={max_a:.2f} >= 4.5 m/s^2")
+
+    def test_round9_slope_bay_result_oriented_slot_lock_and_no_015_spike_e24(self) -> None:
+        """Verifies Round-9 e24 locks PARKING immediately when all 4 corners enter the real 5.5x2.5 slot and never commands th>=0.0145."""
+        slope_rad = math.radians(10.4)
+        lane_out = _make_lane("6", x=-10.1, y_start=60.0, y_end=-60.0, width=3.8, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE)
+        lane_in = _make_lane("7", x=-6.3, y_start=60.0, y_end=-60.0, width=3.9, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE)
+        road = RoadInfo.model_construct(id="3", begin_pos=Vector2(-8.2, 60.0), end_pos=Vector2(-8.2, -60.0), stop_line=[], lanes=[lane_out, lane_in])
+        ys_rt = np.linspace(35.0, -2.88, 42)
+        route = [Vector3(-6.35 if yy > 2.0 else -10.05, float(yy), float(max(0.0, 14.0 - yy) * math.tan(math.radians(2.3)))) for yy in ys_rt]
+        static = SceneStaticData.model_construct(
+            roads=[road],
+            route=route,
+            sub_scenes=[SubSceneInfo.model_construct(name="斜坡泊车", start_point=route[0], end_point=route[-1])],
+            vla_extension=None,
+        )
+        obs_sb = [
+            _make_obs(-428234, ObstacleType.CAR, x=-9.78, y=-8.97, z=4.6, ori_z_deg=90.0, length=4.0, width=1.7),
+            _make_obs(-426240, ObstacleType.CAR, x=-9.78, y=3.79, z=2.3, ori_z_deg=90.0, length=4.0, width=1.8),
+            _make_obs(-1, ObstacleType.PARKING_SLOT, x=-10.09, y=-2.84, z=3.5, ori_z_deg=90.0, length=5.5, width=2.5),
+        ]
+        dt = 1.0 / 30.0
+        # 1) Direct already-inside-slot check: if first reverse already finishes inside 5.5x2.5 slot, lock PARKING immediately without pull-up!
+        ctrl_imm = SlopeBayParkingController()
+        ctrl_imm.on_start(static)
+        ctrl_imm.step(_make_msg(-6.35, 10.0, z=0.7, ori_z_deg=90.0, ori_y_deg=349.6, speed=2.0, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=5.0), [], dt=dt)
+        ctrl_imm.parking.phase = ParkingPhase.STRAIGHTEN
+        ctrl_imm.parking._pullup_mode = False
+        vc_imm = ctrl_imm.step(_make_msg(-10.05, -2.65, z=3.4, ori_z_deg=89.0, ori_y_deg=349.6, speed=0.05, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=30.0), [], dt=dt)
+        self.assertEqual(ctrl_imm.parking.phase, ParkingPhase.HOLD)
+        self.assertFalse(ctrl_imm.parking._pullup_mode)
+        self.assertEqual(vc_imm.gear, GearMode.PARKING)
+
+        # 2) Real-log-calibrated pull-up (where aTh=0.015 slams +6.0 m/s^2): must cap <= 0.0142, lock inside real 5.5x2.5 bay, and keep |a| < 4.5!
+        ctrl = SlopeBayParkingController()
+        ctrl.on_start(static)
+        ctrl.step(_make_msg(-6.35, 10.0, z=0.7, ori_z_deg=90.0, ori_y_deg=349.6, speed=2.0, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=5.0), [], dt=dt)
+        ctrl.parking.phase = ParkingPhase.STRAIGHTEN
+        ctrl.parking._pullup_mode = True
+        ctrl.parking.lon._high_torque_1st_gear = True
+        ctrl.parking.lon._high_gain_brake = True
+        x, y, oz, v = -9.94, -2.15, 85.0, -0.05
+        th_pipe: deque[float] = deque([0.0, 0.0], maxlen=2)
+        br_pipe: deque[float] = deque([0.0, 0.0, 0.0], maxlen=3)
+        fw_a, spool, max_a, max_th = 0.0, 0, 0.0, 0.0
+        for f in range(520):
+            vc = ctrl.step(_make_msg(x, y, z=3.4, ori_z_deg=oz, ori_y_deg=349.6, speed=v, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=37.0 + f * dt), [], dt=dt)
+            max_th = max(max_th, float(vc.throttle))
+            eff_th, eff_br = th_pipe[0], br_pipe[0]
+            th_pipe.append(round(float(vc.throttle), 3))
+            br_pipe.append(float(vc.brake))
+            a_g = 9.81 * math.sin(slope_rad)
+            if vc.gear == GearMode.PARKING:
+                a = -v / dt
+                v = 0.0
+                fw_a = 0.0
+            else:
+                if eff_th < 0.0095:
+                    spool = 0
+                    tgt = 0.0
+                else:
+                    spool += 1
+                    slip_m = 1.0 + max(0.0, -v) * 1.4
+                    tgt = (1150.0 * (eff_th - 0.0092) * slip_m) if spool >= 3 else 250.0 * (eff_th - 0.0090)
+                fw_a += (dt / (0.07 + dt)) * (tgt - fw_a)
+                a_brk = (38.0 * eff_br) if v < -0.01 else ((-38.0 * eff_br) if v > 0.01 else 0.0)
+                v_n = v + (fw_a - a_g + a_brk) * dt
+                a = (v_n - v) / dt
+                v = v_n
+            max_a = max(max_a, abs(a))
+            yaw = metacar_ori_z_to_yaw(oz)
+            rx, ry = x - 1.425 * math.cos(yaw), y - 1.425 * math.sin(yaw)
+            yn = yaw + (v / 2.85) * math.tan(-float(vc.steering) * math.radians(38.0)) * dt
+            x, y = rx + v * math.cos(yaw) * dt + 1.425 * math.cos(yn), ry + v * math.sin(yaw) * dt + 1.425 * math.sin(yn)
+            oz = (-math.degrees(yn)) % 360.0
+            if ctrl.parking.phase == ParkingPhase.DONE:
+                break
+        self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE)
+        self.assertTrue(ctrl.parking._slope_slot_latched)
+        self.assertLess(max_th, 0.0145, f"Commanded th={max_th:.4f} >= 0.0145 (rounds to 0.015 spike!)")
+        self.assertLess(max_a, 4.5, f"Real-calibrated e24 peak |a|={max_a:.2f} >= 4.5 m/s^2")
+        self.assertTrue(ctrl.parking._is_ego_inside_slot(x, y, metacar_ori_z_to_yaw(oz), margin_l=0.10, margin_w=0.08))
 
 
 if __name__ == "__main__":

@@ -1296,6 +1296,7 @@ class ParkingController:
         self.plan: ParkingPlan | None = None
         self.slot: ParkingSlot | None = None
         self._pullup_mode: bool = False
+        self._slope_slot_latched: bool = False
 
     def start(
         self,
@@ -1321,6 +1322,7 @@ class ParkingController:
         )
         self.phase = ParkingPhase.APPROACH
         self._pullup_mode = False
+        self._slope_slot_latched = False
         self.lat.reset()
         self.lon.reset()
         if approach_lon is not None:
@@ -1427,6 +1429,37 @@ class ParkingController:
         )
         return min(d_now, d_close)
 
+    def _is_ego_inside_slot(
+        self,
+        ego_x: float,
+        ego_y: float,
+        ego_yaw_rad: float,
+        ego_length: float | None = None,
+        ego_width: float | None = None,
+        margin_l: float = 0.14,
+        margin_w: float = 0.08,
+    ) -> bool:
+        """Return True iff all 4 corners of ego OBB lie strictly inside `self.slot` with safety margins."""
+        if self.slot is None or self.plan is None:
+            return False
+        gx, gy, gyaw = self.plan.goal_point
+        eff_l = float(ego_length) if (ego_length is not None and ego_length > 1.0) else self.core_cfg.vehicle.length
+        eff_w = float(ego_width) if (ego_width is not None and ego_width > 0.5) else self.core_cfg.vehicle.width
+        ego_obb = OBB2D(cx=ego_x, cy=ego_y, yaw=ego_yaw_rad, length=eff_l, width=eff_w)
+        corners = obb_corners(ego_obb)
+        # Use physical bay length (<= 5.5 m if inflated to 5.8 m by planner padding) so all 4 corners
+        # are guaranteed strictly inside the actual painted slot rectangle.
+        phys_sl = min(self.slot.length, 5.5) if self.slot.parking_type == ParkingType.SLOPE_PARALLEL else self.slot.length
+        half_sl = 0.5 * phys_sl - margin_l
+        half_sw = 0.5 * self.slot.width - margin_w
+        if half_sl <= 0.0 or half_sw <= 0.0:
+            return False
+        for cx, cy in corners:
+            lx, ly = world_to_ego(float(cx), float(cy), gx, gy, gyaw)
+            if abs(lx) > half_sl or abs(ly) > half_sw:
+                return False
+        return True
+
     def step(
         self,
         ego_x: float,
@@ -1436,6 +1469,8 @@ class ParkingController:
         dt: float = 0.05,
         obstacles: Sequence[ObstacleInfo] | None = None,
         actual_gear: GearMode | None = None,
+        ego_length: float | None = None,
+        ego_width: float | None = None,
     ) -> VehicleControl:
         """Advance parking state machine and return VehicleControl."""
         if self.plan is None or self.slot is None:
@@ -1582,9 +1617,40 @@ class ParkingController:
             ex_goal, _ = world_to_ego(ego_x, ego_y, gx, gy, gyaw)
             yaw_err = abs(angle_diff(gyaw, ego_yaw_rad))
 
+            # Result-oriented early lock for SLOPE_PARALLEL: once all 4 corners of the ego vehicle
+            # are strictly inside the parking bay lines with clean alignment, stop climbing immediately
+            # and lock PARKING (avoids unnecessary uphill crawl/rollback spikes on 10 deg hills!).
+            if self.slot.parking_type == ParkingType.SLOPE_PARALLEL and not self._slope_slot_latched:
+                if yaw_err <= math.radians(4.5) and self._is_ego_inside_slot(
+                    ego_x,
+                    ego_y,
+                    ego_yaw_rad,
+                    ego_length=ego_length,
+                    ego_width=ego_width,
+                    margin_l=0.14,
+                    margin_w=0.08,
+                ):
+                    self._slope_slot_latched = True
+
+            if self._slope_slot_latched and abs(speed) <= 0.10:
+                self.phase = ParkingPhase.HOLD
+                return VehicleControl(
+                    throttle=0.0,
+                    brake=1.0,
+                    steering=0.0,
+                    gear=GearMode.PARKING,
+                    hazard_lights_on=True,
+                )
+
             # If reverse parking finished significantly behind slot center (e.g. tight parallel S-curve),
             # latch smooth forward pull-up to center cleanly inside the bay.
-            if is_rev and not self._pullup_mode and ex_goal < -(self.cfg.position_tol + 0.10) and abs(speed) <= 0.15:
+            if (
+                is_rev
+                and not self._pullup_mode
+                and not self._slope_slot_latched
+                and ex_goal < -(self.cfg.position_tol + 0.10)
+                and abs(speed) <= 0.15
+            ):
                 self._pullup_mode = True
                 self.lat.reset(keep_calibration=True)
                 prev_ht = self.lon._high_torque_1st_gear
@@ -1632,7 +1698,7 @@ class ParkingController:
             # a turn (d_now < 0.10 and d_close < 0.35), or already contacting (d_now < 0.03) — never
             # freeze forward pull-up away from a close rear bumper when ahead clearance is wide open!
             blocked = (d_now < 0.03) or (d_now < 0.10 and d_close < 0.35) or (d_close < 0.16)
-            if blocked:
+            if blocked or self._slope_slot_latched:
                 stop_d_str = 0.0
             fwd_margin = self.core_cfg.vehicle.default_cruise_margin_mps
             str_speed_limit = (
@@ -1659,6 +1725,7 @@ class ParkingController:
                 (abs(ex_goal) <= self.cfg.position_tol and dist_goal <= 0.45 and yaw_err <= math.radians(max(self.cfg.heading_tol_deg * 2.5, 10.0)))
                 or overshot
                 or in_slot_hold
+                or self._slope_slot_latched
                 or (blocked and dist_goal <= 0.85)
             )
             if reached_slot and abs(speed) <= 0.15:

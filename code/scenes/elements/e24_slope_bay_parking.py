@@ -295,17 +295,31 @@ class SlopeBayParkingController(BaseSceneController):
                     approach_lon=self.lon,
                 )
                 self._parking_active = True
+                ego_l_log = float(msg.main_vehicle.length) if (msg.main_vehicle and msg.main_vehicle.length) else self.config.vehicle.length
+                ego_w_log = float(msg.main_vehicle.width) if (msg.main_vehicle and msg.main_vehicle.width) else self.config.vehicle.width
                 logger.info(
-                    "Engaged SLOPE_PARALLEL parking for slot (%.2f, %.2f), slope=%.1f deg",
+                    "Engaged SLOPE_PARALLEL parking for slot (%.2f, %.2f), slope=%.1f deg, ego=(%.2fx%.2f)",
                     slot.center_x,
                     slot.center_y,
                     math.degrees(slot.slope_rad),
+                    ego_l_log,
+                    ego_w_log,
                 )
 
         if self._parking_active:
             act_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+            ego_l_now = float(msg.main_vehicle.length) if (msg.main_vehicle and msg.main_vehicle.length) else None
+            ego_w_now = float(msg.main_vehicle.width) if (msg.main_vehicle and msg.main_vehicle.width) else None
             return self.parking.step(
-                ego_x, ego_y, ego_yaw, speed, dt=dt, obstacles=msg.obstacles, actual_gear=act_gear
+                ego_x,
+                ego_y,
+                ego_yaw,
+                speed,
+                dt=dt,
+                obstacles=msg.obstacles,
+                actual_gear=act_gear,
+                ego_length=ego_l_now,
+                ego_width=ego_w_now,
             )
 
         if self.ref_path is None or len(self.ref_path) < 2:

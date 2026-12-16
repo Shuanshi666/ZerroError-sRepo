@@ -56,7 +56,7 @@ class GreenNoEntryController(BaseSceneController):
 
     def __init__(self, config: CoreConfig | None = None) -> None:
         cfg = config or CoreConfig()
-        cfg.perception.red_light_stop_target_dist = 1.5
+        cfg.perception.red_light_stop_target_dist = 1.0
         cfg.perception.green_blockage_check_dist = 52.0
         cfg.perception.green_blockage_speed_thresh = 1.8
         cfg.perception.green_blockage_min_gap = 48.0
@@ -187,7 +187,7 @@ class GreenNoEntryController(BaseSceneController):
             elif self._waiting_for_clear:
                 # Confirm exit remains clear briefly before crossing the stop line
                 self._clear_confirm_timer += dt
-                if self._clear_confirm_timer < 0.5:
+                if self._clear_confirm_timer < 0.15:
                     stop_dist = target_stop
                     if target_stop <= 0.3 and speed <= 0.25:
                         force_hold = True
