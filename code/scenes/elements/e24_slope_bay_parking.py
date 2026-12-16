@@ -303,7 +303,10 @@ class SlopeBayParkingController(BaseSceneController):
                 )
 
         if self._parking_active:
-            return self.parking.step(ego_x, ego_y, ego_yaw, speed, dt=dt, obstacles=msg.obstacles)
+            act_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+            return self.parking.step(
+                ego_x, ego_y, ego_yaw, speed, dt=dt, obstacles=msg.obstacles, actual_gear=act_gear
+            )
 
         if self.ref_path is None or len(self.ref_path) < 2:
             return VehicleControl(throttle=0.0, brake=0.6, steering=0.0, gear=GearMode.DRIVE)

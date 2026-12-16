@@ -124,6 +124,10 @@ class LongitudinalController:
         self._ever_in_high_gear: bool = False
         self._standstill_accel_time: float = 0.0
         self._saw_standstill_jitter: bool = False
+        self._launch_cut_used: bool = False
+        self._launch_cut_prev: bool = False
+        self._post_hold_relaunch: bool = False
+        self._gear_shift_hold_time: float = 0.0
         self._low_speed_stall_time: float = 0.0
         self._slope_deadzone_boost: float = 0.0
         self._recent_throttles: deque[float] = deque(maxlen=5)
@@ -164,6 +168,10 @@ class LongitudinalController:
         self._ever_in_high_gear = False
         self._standstill_accel_time = 0.0
         self._saw_standstill_jitter = False
+        self._launch_cut_used = False
+        self._launch_cut_prev = False
+        self._post_hold_relaunch = False
+        self._gear_shift_hold_time = 0.0
         self._low_speed_stall_time = 0.0
         self._slope_deadzone_boost = 0.0
         self._recent_throttles.clear()
@@ -348,6 +356,7 @@ class LongitudinalController:
         force_hold: bool = False,
         hold_duration_sec: float | None = None,
         steering_cmd: float = 0.0,
+        actual_gear: GearMode | None = None,
     ) -> LongitudinalOutput:
         """Compute smooth throttle, brake, and gear commands for this control cycle."""
         dt_eff = max(dt, 1e-3)
@@ -436,6 +445,19 @@ class LongitudinalController:
         slope_th_gain_1st = 0.0054 + (0.0082 - 0.0054) * v_blend
         eff_th_ff = min(th_ff, slope_th_gain_1st * max(a_grav_eff, 0.0)) if ht_1st_slope else min(th_ff, 0.36)
         eff_br_ff = min(br_ff, 0.028 * max(-a_grav_eff, 0.0)) if (metacar_plant and br_ff >= 0.05) else br_ff
+
+        # Detect flat-ground re-launch from a completed stop (e.g. red light HOLD -> green ACCEL)
+        # while high-torque 1st gear is already identified (never active on initial launch!).
+        if (
+            prev_state in (LongitudinalState.HOLD, LongitudinalState.PRECISION_STOP)
+            and self.state == LongitudinalState.ACCEL
+            and self._high_torque_1st_gear
+            and th_ff < 0.05
+            and speed_pos < 0.15
+        ):
+            self._post_hold_relaunch = True
+        elif self.state != LongitudinalState.ACCEL or speed_pos >= 0.70 or th_ff >= 0.05:
+            self._post_hold_relaunch = False
 
         # Gear-state observer for MetaCar (1st gear vs 2nd+ gear)
         if reverse or self.state == LongitudinalState.HOLD or speed_pos < 3.0:
@@ -544,12 +566,13 @@ class LongitudinalController:
             and (self._jerk_ema < 8.0)
             and (self._raw_jerk < 10.0)
         )
+        th_stall_min = 0.0035 if self._post_hold_relaunch else 0.004
         if (
             (ht_1st_flat or ht_1st_slope)
             and speed_pos < 5.05
             and (v_target - travel_speed) > (0.12 if ht_1st_slope else 0.35)
-            and (a_est < 0.30 or travel_speed < -0.03)
-            and self._prev_throttle > 0.004
+            and (a_est < 0.30 or travel_speed < (-0.001 if ht_1st_slope else -0.03))
+            and self._prev_throttle > th_stall_min
         ):
             self._low_speed_stall_time += dt_eff
         else:
@@ -577,7 +600,12 @@ class LongitudinalController:
             else:
                 base_1st_cap = 0.0220
         base_1st_cap *= self._tc_1st_gain_scale
-        cap_1st_ht = min(0.045, base_1st_cap + 0.018 * max(0.0, self._low_speed_stall_time - 0.85))
+        if self._post_hold_relaunch and speed_pos < 0.70:
+            # Gently lift post-stop re-launch cap (0.0040 -> up to 0.0056) when stalling below 0.70 m/s
+            # so red-light departures accelerate cleanly through the intersection instead of creeping!
+            cap_1st_ht = min(0.0056, base_1st_cap + 0.006 * max(0.0, self._low_speed_stall_time - 0.45))
+        else:
+            cap_1st_ht = min(0.045, base_1st_cap + 0.018 * max(0.0, self._low_speed_stall_time - 0.85))
         if not clutch_coupled:
             slope_margin = 0.0010 if speed_pos < 1.2 else (0.0018 if speed_pos < 1.8 else 0.0038)
         else:
@@ -585,20 +613,28 @@ class LongitudinalController:
         # Adaptive Hill-Deadzone Observer (ht_1st_slope only):
         # Never scale gravity-balance eff_th_ff down by _tc_1st_gain_scale (otherwise a prior flat-ground
         # transient reduces uphill throttle below g*sin(theta) and causes unstoppable rollback on 10 deg hills!).
-        # Bounded at 0.0034 so 10.2 deg hill climbs right in MetaCar's 0.0125..0.0138 (+2.0..+3.0 m/s^2) sweet
-        # spot instead of escalating to 0.016..0.017 (+5.3..+5.6 m/s^2)!
-        slope_stall_delay = 0.40 if (ht_1st_slope and travel_speed < 0.15) else 0.85
+        # Bounded at 0.0040 so 10.2 deg nonlinear MetaCar hills climb steadily around 0.0135..0.0144 without spiking!
+        active_hill_rollback = ht_1st_slope and travel_speed < -0.05 and a_est < -0.40 and self._prev_throttle >= 0.008
+        slope_stall_delay = 0.31 if active_hill_rollback else (0.40 if (ht_1st_slope and travel_speed < 0.15) else 0.85)
         if not ht_1st_slope:
             self._slope_deadzone_boost = 0.0 if th_ff < 0.02 else max(0.0, self._slope_deadzone_boost - 0.015 * dt_eff)
         elif self.state == LongitudinalState.HOLD and abs_speed <= 0.12:
             self._slope_deadzone_boost = 0.0
-        elif self._inst_accel > 2.2 or a_est > 1.9:
+        elif self._inst_accel > 4.0 or a_est > 3.4:
             self._slope_deadzone_boost = max(0.0, self._slope_deadzone_boost - 0.025 * dt_eff)
+        elif self._inst_accel > 3.5 or a_est > 2.9:
+            self._slope_deadzone_boost = max(0.0, self._slope_deadzone_boost - 0.006 * dt_eff)
         elif travel_speed > 0.60:
             # Standstill/crawl clutch deadzone fades out once rolling uphill cleanly above 0.6 m/s
             self._slope_deadzone_boost = max(0.0, self._slope_deadzone_boost - 0.012 * dt_eff)
-        elif travel_speed < 0.20 and self._low_speed_stall_time >= slope_stall_delay and (a_est < 0.25 or travel_speed < -0.02):
-            self._slope_deadzone_boost = min(0.0034, self._slope_deadzone_boost + 0.012 * dt_eff)
+        elif (
+            travel_speed < 0.20
+            and self._low_speed_stall_time >= slope_stall_delay
+            and (a_est < 0.25 or travel_speed < -0.02)
+            and self._raw_jerk < 20.0
+        ):
+            dz_rate = 0.025 if active_hill_rollback else 0.012
+            self._slope_deadzone_boost = min(0.0040, self._slope_deadzone_boost + dz_rate * dt_eff)
 
         cap_1st_slope = min(
             0.048,
@@ -636,6 +672,10 @@ class LongitudinalController:
         if upshift_caught:
             self._accel_throttle_cmd = min(self._accel_throttle_cmd, 0.05)
 
+        if self.state != LongitudinalState.ACCEL or speed_pos >= 0.65 or self._standstill_accel_time >= 0.45:
+            self._launch_cut_used = False
+            self._launch_cut_prev = False
+
         raw_throttle = 0.0
         raw_brake = 0.0
         gear = GearMode.REVERSE if reverse else GearMode.DRIVE
@@ -660,17 +700,17 @@ class LongitudinalController:
                 rollback_active = (travel_speed < -0.04) or (th_ff >= 0.05 and travel_speed < -0.015)
                 # TC Launch Breakaway Pre-Bite Cut (MetaCar flat launch only):
                 # MetaCar's 1st-gear flywheel/clutch has a 2-3 frame surge tail once static friction breaks.
-                # Cutting throttle to 0.0 on the VERY FIRST frame motion begins (v >= 0.014, a_inst >= 0.30)
-                # removes 1-2 frames of excess torque and keeps BOTH Group-1 (0.0055) and Group-2 (0.010)
-                # launches strictly below 4.5 m/s^2 instead of spiking 5.5..10.5 m/s^2!
+                # Cutting throttle to 0.0 ONCE per standstill launch removes excess breakaway torque while
+                # preventing repeated cuts at 0.02..0.15 m/s (fixes GreenNoEntry post-red-light stall!).
+                low_v_cut_thresh = 0.80 if self._post_hold_relaunch else 0.30
                 launch_breakaway_cut = (
                     th_ff < 0.05
                     and (self._high_torque_1st_gear or self._saw_standstill_jitter)
                     and 0.014 <= speed_pos < 0.55
                     and peak_recent_th < 0.035
                     and (
-                        (speed_pos < 0.18 and self._inst_accel >= 0.30)
-                        or (speed_pos < 0.38 and self._inst_accel >= 0.90)
+                        (not self._launch_cut_used and speed_pos < 0.18 and self._inst_accel >= low_v_cut_thresh)
+                        or (not self._launch_cut_used and speed_pos < 0.38 and self._inst_accel >= 0.90)
                         or (speed_pos < 0.55 and self._inst_accel >= 1.80)
                     )
                 )
@@ -758,6 +798,10 @@ class LongitudinalController:
                         raw_throttle = clamp(net, 0.0, th_cap if (th_ff < 0.05 or ht_1st_slope) else self.cfg.accel_throttle_max)
                     else:
                         raw_brake = clamp(-net, 0.0, self.cfg.decel_brake_max)
+
+            if self._launch_cut_prev and not launch_cut_active:
+                self._launch_cut_used = True
+            self._launch_cut_prev = launch_cut_active
 
         elif self.state == LongitudinalState.CRUISE:
             self._hold_elapsed = 0.0
@@ -955,11 +999,17 @@ class LongitudinalController:
                     a_meas_up = max(a_est, 0.85 * self._inst_accel) if self._inst_accel > 0.0 else a_est
                     a_err_up = a_des_up - a_meas_up
                     ki_up = 0.048 if (a_meas_up < -0.20 and a_err_up > 0.0) else (0.036 if a_err_up >= 0.0 else 0.032)
-                    up_floor = (
-                        min(creep_cap, 0.96 * eff_th_ff + 0.50 * self._slope_deadzone_boost)
-                        if (d_rem > self.cfg.precision_stop_tol + 0.02 and travel_speed < v_des + 0.04 and a_meas_up < 2.2)
-                        else 0.0
-                    )
+                    if d_rem > self.cfg.precision_stop_tol + 0.02 and travel_speed < v_des + 0.04:
+                        if a_meas_up < 2.2:
+                            up_floor = min(creep_cap, 0.96 * eff_th_ff + 0.65 * self._slope_deadzone_boost)
+                        elif a_meas_up < 3.4 and self._slope_deadzone_boost > 0.001:
+                            # On nonlinear hills, feather gently onto gravity-balance floor instead of
+                            # collapsing to 0.001 (prevents clutch disengagement and rollback oscillation!).
+                            up_floor = min(creep_cap, 0.90 * eff_th_ff + 0.50 * self._slope_deadzone_boost)
+                        else:
+                            up_floor = 0.0
+                    else:
+                        up_floor = 0.0
                     if self._accel_throttle_cmd < up_floor:
                         self._accel_throttle_cmd = up_floor
                     self._accel_throttle_cmd = clamp(
@@ -1103,6 +1153,23 @@ class LongitudinalController:
                     self.cfg.stop_brake_max,
                 )
 
+        # Hill-hold assist during MetaCar's REVERSE/PARKING -> NEUTRAL -> DRIVE transmission shift
+        # on steep uphill slopes (prevents 10-frame NEUTRAL free-fall to -0.54 m/s and +6.2 m/s^2 slam!).
+        gear_shift_hill_hold = (
+            ht_1st_slope
+            and gear == GearMode.DRIVE
+            and actual_gear is not None
+            and actual_gear != GearMode.DRIVE
+            and self._gear_shift_hold_time < 0.45
+        )
+        if gear_shift_hill_hold:
+            self._gear_shift_hold_time += dt_eff
+            raw_throttle = 0.0
+            self._accel_throttle_cmd = 0.0
+            raw_brake = clamp(0.028 * max(a_grav_eff, 0.0) + 0.008, 0.045, 0.075)
+        elif actual_gear is None or actual_gear == GearMode.DRIVE or gear != GearMode.DRIVE:
+            self._gear_shift_hold_time = 0.0
+
         # Ensure raw commands are mutually exclusive before TC/ABS supervision
         if raw_brake > 0.0:
             raw_throttle = 0.0
@@ -1170,7 +1237,7 @@ class LongitudinalController:
                 ht_1st_flat=(ht_1st_flat or ht_1st_slope),
                 is_flat=(th_ff < 0.05),
                 keep_alive_floor=(
-                    0.90 * eff_th_ff + 0.45 * self._slope_deadzone_boost if ht_1st_slope else 0.0028
+                    0.95 * eff_th_ff + 0.65 * self._slope_deadzone_boost if ht_1st_slope else 0.0028
                 ),
             )
             brake_guarded, br_cut, abs_phase = self._apply_abs_supervision(
@@ -1207,7 +1274,9 @@ class LongitudinalController:
                 if metacar_brake_mode
                 else self.cfg.brake_slew_up
             )
-            if br_cut or abs_phase == ABSPhase.HOLD:
+            if gear_shift_hill_hold:
+                brake = brake_guarded
+            elif br_cut or abs_phase == ABSPhase.HOLD:
                 # ABS RELEASE drops instantly; ABS HOLD freezes pressure against hydraulic lag
                 max_br = self._prev_brake if abs_phase == ABSPhase.HOLD else (self._prev_brake + eff_br_slew_up * dt_eff)
                 brake = min(brake_guarded, max_br)
@@ -1251,10 +1320,14 @@ class LongitudinalController:
                 # Allow immediate TC throttle cut/feather down to target (including 0.0)
                 throttle = min(throttle_guarded, self._prev_throttle + eff_slew_up * dt_eff)
             else:
-                # Allow gravity-matching base floor only when launching uphill from standstill in ACCEL.
+                # Allow gravity-matching base floor when launching uphill from standstill in ACCEL
+                # or resuming 1st-gear uphill climb in PRECISION_STOP (avoids 4-frame slew-up rollback).
                 slew_base = (
                     max(self._prev_throttle, eff_th_ff)
-                    if (th_ff > 0.05 and self.state == LongitudinalState.ACCEL and travel_speed < 0.25)
+                    if (
+                        (th_ff > 0.05 and self.state == LongitudinalState.ACCEL and travel_speed < 0.25)
+                        or (ht_1st_slope and self.state == LongitudinalState.PRECISION_STOP and travel_speed < 0.05 and throttle_guarded >= eff_th_ff)
+                    )
                     else self._prev_throttle
                 )
                 throttle = clamp(
@@ -1457,15 +1530,22 @@ class LongitudinalController:
         a_pos_inst = max(0.0, a_inst)
         if ht_1st_flat and not is_flat:
             # On MetaCar 1st-gear uphill (e.g. 10.2 deg slope bay), normal clutch engagement ramps
-            # a from -0.1 -> +2.1 m/s^2 (high positive jerk); use mild jerk lead and feather smoothly
-            # onto gravity-hold keep_alive_floor instead of dropping to 0.0 and causing rollback!
-            jerk_lead = (
-                clamp(0.025 * self._jerk_ema, 0.0, 0.8)
-                if (a_inst > self._prev_inst_accel and self._jerk_ema > 12.0 and a_pos_inst > 1.2)
-                else 0.0
-            )
-            a_pos_pred = a_pos_inst + jerk_lead
-            a_pos_eff = max(a_est, 0.90 * a_pos_inst, 0.85 * a_pos_pred)
+            # a from -0.1 -> +2.1 m/s^2 (moderate jerk); use mild jerk lead normally, and add fast
+            # raw-jerk anticipation only on sharp rollback-rebound surges (> 45 m/s^3) so TC feathers
+            # 1 frame BEFORE the 2-frame actuator pipe slams > 5.0 m/s^2!
+            if a_inst > self._prev_inst_accel and self._raw_jerk > 45.0 and a_pos_inst > 1.0:
+                eff_jerk_up = max(self._jerk_ema, 0.75 * self._raw_jerk)
+                jerk_lead = clamp(0.042 * eff_jerk_up, 0.0, 2.2)
+                a_pos_pred = a_pos_inst + jerk_lead
+                a_pos_eff = max(a_est, 0.90 * a_pos_inst, 0.92 * a_pos_pred)
+            else:
+                jerk_lead = (
+                    clamp(0.025 * self._jerk_ema, 0.0, 0.8)
+                    if (a_inst > self._prev_inst_accel and self._jerk_ema > 12.0 and a_pos_inst > 1.2)
+                    else 0.0
+                )
+                a_pos_pred = a_pos_inst + jerk_lead
+                a_pos_eff = max(a_est, 0.90 * a_pos_inst, 0.85 * a_pos_pred)
         elif ht_1st_flat and is_flat:
             # MetaCar flat 1st gear: include single-frame raw jerk (no EMA lag!) so sudden clutch bites
             # (f=55..56, f=74..76) feather 1-2 frames BEFORE 2-frame actuator lag slams > 5.0 m/s^2!

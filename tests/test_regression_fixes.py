@@ -2175,6 +2175,277 @@ class TestRegressionFixes(unittest.TestCase):
         self.assertLess(max_decel, 4.5, f"Cornering ABS+CBC peak decel={max_decel:.2f} >= 4.5 m/s^2")
         self.assertLessEqual(v, 6.8, f"Cornering ABS+CBC failed to slow down: v={v:.2f}")
 
+    def test_round8_parallel_parking_approach_lon_handoff_no_spike_e22(self) -> None:
+        """Reproduces Round-7 ParallelParkingController f=204->212 (+6.11 m/s^2) handoff spike."""
+        lane22 = _make_lane("22", -5.5, 60.0, -60.0, 3.5, LineType.DASH_LINE, LineType.DASH_LINE)
+        lane23 = _make_lane("23", -1.9, 60.0, -60.0, 3.8, LineType.MIDDLE_LINE, LineType.DASH_LINE)
+        lane24 = _make_lane("24", -9.2, 60.0, -60.0, 3.5, LineType.DASH_LINE, LineType.SIDE_LINE)
+        road = RoadInfo.model_construct(id="11", lanes=[lane22, lane23, lane24])
+        ys = np.linspace(30.0, -2.79, 34)
+        xs = np.linspace(-6.35, -10.08, 34)
+        route = [Vector3(float(xx), float(yy), 0.0) for xx, yy in zip(xs, ys)]
+        static = SceneStaticData.model_construct(
+            roads=[road],
+            route=route,
+            sub_scenes=[SubSceneInfo.model_construct(name="平行车道泊车", start_point=route[0], end_point=route[-1])],
+            vla_extension=None,
+        )
+        obs = [
+            _make_obs(-428234, ObstacleType.CAR, x=-9.78, y=-8.97, ori_z_deg=90.0, length=4.0, width=1.7),
+            _make_obs(-426240, ObstacleType.CAR, x=-9.78, y=3.79, ori_z_deg=90.0, length=4.0, width=1.8),
+            _make_obs(-1, ObstacleType.PARKING_SLOT, x=-9.78, y=-2.84, ori_z_deg=90.0, length=5.5, width=2.5),
+        ]
+        ctrl = ParallelParkingController()
+        ctrl.on_start(static)
+        # Simulate exact f=203->204 handoff at v=2.10 m/s after approach lon identified MetaCar plant
+        ctrl.lon._high_torque_1st_gear = True
+        ctrl.lon._high_gain_brake = True
+        step, st = self._make_round6_metacar_twin(group=2, spawn_hold_s=0.0, max_steer_deg=38.0)
+        st["broken_away"] = True
+        dt = 1.0 / 30.0
+        x, y, oz, v = -6.87, 25.00, 96.2, 2.10
+        max_th_handoff = 0.0
+        for f in range(1200):
+            vc = ctrl.step(
+                _make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=obs, end_point=(-10.08, -2.79, 0.0), used_time=6.8 + f * dt),
+                [],
+                dt=dt,
+            )
+            if f < 20:
+                max_th_handoff = max(max_th_handoff, float(vc.throttle))
+            x, y, oz, v, _ = step(x, y, oz, v, vc, dt=dt, t=6.8 + f * dt)
+            if ctrl._parking_active and ctrl.parking.phase == ParkingPhase.DONE:
+                break
+        self.assertTrue(ctrl.parking.lon._high_torque_1st_gear, "e22 failed to inherit approach_lon identification!")
+        self.assertLess(max_th_handoff, 0.015, f"e22 handoff spiked throttle to {max_th_handoff:.4f} (old bug: 0.044)!")
+        self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE, "e22 did not complete parallel parking")
+        self.assertLessEqual(math.hypot(x - (-9.78), y - (-2.84)), 0.18)
+        self.assertLess(st["max_a"], 4.5, f"e22 MetaCar peak |a|={st['max_a']:.2f} >= 4.5 m/s^2")
+
+    def test_round8_slope_bay_neutral_hill_hold_and_deadzone_pullup_e24(self) -> None:
+        """Reproduces Round-7 SlopeBayParkingController f=1110..1251 (10-frame NEUTRAL rollback + deadzone bounce)."""
+        slope_deg = 10.4
+        slope_rad = math.radians(slope_deg)
+        lane_out = _make_lane("6", x=-10.1, y_start=60.0, y_end=-60.0, width=3.8, left_type=LineType.DASH_LINE, right_type=LineType.SIDE_LINE)
+        lane_in = _make_lane("7", x=-6.3, y_start=60.0, y_end=-60.0, width=3.9, left_type=LineType.MIDDLE_LINE, right_type=LineType.DASH_LINE)
+        road = RoadInfo.model_construct(id="3", begin_pos=Vector2(-8.2, 60.0), end_pos=Vector2(-8.2, -60.0), stop_line=[], lanes=[lane_out, lane_in])
+        ys_rt = np.linspace(35.0, -2.88, 42)
+        route = [
+            Vector3(-6.35 if yy > 2.0 else -10.05, float(yy), float(max(0.0, 14.0 - yy) * math.tan(math.radians(2.3))))
+            for yy in ys_rt
+        ]
+        static = SceneStaticData.model_construct(
+            roads=[road],
+            route=route,
+            sub_scenes=[SubSceneInfo.model_construct(name="斜坡泊车", start_point=route[0], end_point=route[-1])],
+            vla_extension=None,
+        )
+        obs_sb = [
+            _make_obs(-428234, ObstacleType.CAR, x=-9.78, y=-8.97, z=4.6, ori_z_deg=90.0, length=4.0, width=1.7),
+            _make_obs(-426240, ObstacleType.CAR, x=-9.78, y=3.79, z=2.3, ori_z_deg=90.0, length=4.0, width=1.8),
+            _make_obs(-1, ObstacleType.PARKING_SLOT, x=-10.09, y=-2.84, z=3.5, ori_z_deg=90.0, length=5.5, width=2.5),
+        ]
+        dt = 1.0 / 30.0
+        for tc_scale in (1.0, 0.72):
+            ctrl = SlopeBayParkingController()
+            ctrl.on_start(static)
+            ctrl.step(
+                _make_msg(-6.35, 10.0, z=0.7, ori_z_deg=90.0, ori_y_deg=349.6, speed=2.0, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=5.0),
+                [],
+                dt=dt,
+            )
+            ctrl.parking.phase = ParkingPhase.STRAIGHTEN
+            ctrl.parking._pullup_mode = True
+            ctrl.parking.lon._high_torque_1st_gear = True
+            ctrl.parking.lon._high_gain_brake = True
+            ctrl.parking.lon._tc_1st_gain_scale = tc_scale
+
+            x, y, oz, v = -9.94, -2.16, 84.9, 0.010
+            act_gear = GearMode.PARKING
+            neutral_rem = 0
+            th_pipe: deque[float] = deque([0.0, 0.0], maxlen=2)
+            br_pipe: deque[float] = deque([0.0, 0.0, 0.0], maxlen=3)
+            fw_a = 0.0
+            spool = 0
+            max_a = 0.0
+            for f in range(550):
+                msg = _make_msg(x, y, z=3.4, ori_z_deg=oz, ori_y_deg=349.6, speed=v, obstacles=obs_sb, end_point=(-10.05, -2.88, 3.5), used_time=37.0 + f * dt)
+                msg.main_vehicle.gear = act_gear
+                vc = ctrl.step(msg, [], dt=dt)
+                if act_gear == GearMode.PARKING and vc.gear == GearMode.DRIVE:
+                    act_gear = GearMode.NEUTRAL
+                    neutral_rem = 10
+                elif act_gear == GearMode.NEUTRAL:
+                    neutral_rem -= 1
+                    if neutral_rem <= 0:
+                        act_gear = GearMode.DRIVE
+                elif vc.gear == GearMode.PARKING:
+                    act_gear = GearMode.PARKING
+
+                eff_th = th_pipe[0]
+                eff_br = br_pipe[0]
+                th_pipe.append(float(vc.throttle))
+                br_pipe.append(float(vc.brake))
+                a_g = 9.81 * math.sin(slope_rad)
+                if act_gear == GearMode.PARKING:
+                    a = -v / dt
+                    v = 0.0
+                    fw_a = 0.0
+                elif act_gear == GearMode.NEUTRAL:
+                    a_brk = (38.0 * eff_br) if v < -0.01 else ((-38.0 * eff_br) if v > 0.01 else 0.0)
+                    if abs(v) <= 0.03 and 38.0 * eff_br >= a_g:
+                        v_n = 0.0
+                    else:
+                        v_n = v + (-a_g + a_brk) * dt
+                        if v < 0.0 < v_n and 38.0 * eff_br > a_g:
+                            v_n = 0.0
+                    a = (v_n - v) / dt
+                    v = v_n
+                else:
+                    if eff_th < 0.010:
+                        spool = 0
+                        tgt = 0.0
+                    elif eff_th < 0.0135:
+                        spool = min(spool + 1, 3)
+                        tgt = 250.0 * (eff_th - 0.0095)
+                    else:
+                        spool += 1
+                        slip_m = 1.0 + max(0.0, -v) * 1.4
+                        tgt = (1200.0 * (eff_th - 0.0102) * slip_m) if spool >= 4 else 250.0 * (eff_th - 0.0095)
+                    fw_a += (dt / (0.075 + dt)) * (tgt - fw_a)
+                    a_brk = (38.0 * eff_br) if v < -0.01 else ((-38.0 * eff_br) if v > 0.01 else 0.0)
+                    v_n = v + (fw_a - a_g + a_brk) * dt
+                    a = (v_n - v) / dt
+                    v = v_n
+                max_a = max(max_a, abs(a))
+                yaw = metacar_ori_z_to_yaw(oz)
+                rx, ry = x - 1.425 * math.cos(yaw), y - 1.425 * math.sin(yaw)
+                yn = yaw + (v / 2.85) * math.tan(-float(vc.steering) * math.radians(38.0)) * dt
+                x, y = rx + v * math.cos(yaw) * dt + 1.425 * math.cos(yn), ry + v * math.sin(yaw) * dt + 1.425 * math.sin(yn)
+                oz = (-math.degrees(yn)) % 360.0
+                if ctrl.parking.phase == ParkingPhase.DONE:
+                    break
+            self.assertEqual(ctrl.parking.phase, ParkingPhase.DONE, f"[tc={tc_scale}] e24 pull-up did not finish!")
+            self.assertLessEqual(math.hypot(x - (-10.09), y - (-2.84)), 0.18, f"[tc={tc_scale}] endD too large")
+            self.assertLessEqual(abs(oz - 90.0), 3.0, f"[tc={tc_scale}] heading crooked: oz={oz:.1f}")
+            self.assertLess(max_a, 4.5, f"[tc={tc_scale}] e24 NEUTRAL+deadzone peak |a|={max_a:.2f} >= 4.5 m/s^2")
+
+    def test_round8_green_no_entry_post_stop_relaunch_no_limit_cycle_e25(self) -> None:
+        """Reproduces Round-7 GreenNoEntryController f=491..2768 post-red-light 0.02<->0.15 m/s re-launch stall."""
+        rt = [Vector3(-5.59, float(yy), 0.0) for yy in np.linspace(39.27, -29.73, 70)]
+        static = SceneStaticData.model_construct(
+            roads=[],
+            route=rt,
+            sub_scenes=[SubSceneInfo.model_construct(name="绿灯禁行", start_point=rt[0], end_point=rt[-1])],
+            vla_extension=None,
+        )
+
+        def _make_tl(s_state, s_rem):
+            tl1 = TrafficLightInfo.model_construct(
+                id="0", road_id="1", position=Vector3(-9.67, -20.22, 0.0),
+                left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                straight_state=s_state, straight_remaining_time=s_rem,
+                right_state=TrafficLightState.RED, right_remaining_time=16.0,
+            )
+            tl4 = TrafficLightInfo.model_construct(
+                id="1", road_id="4", position=Vector3(9.67, 20.22, 0.0),
+                left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                straight_state=s_state, straight_remaining_time=s_rem,
+                right_state=TrafficLightState.RED, right_remaining_time=16.0,
+            )
+            tl3 = TrafficLightInfo.model_construct(
+                id="2", road_id="3", position=Vector3(-20.23, 9.67, 0.0),
+                left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                straight_state=TrafficLightState.RED, straight_remaining_time=16.0,
+                right_state=TrafficLightState.RED, right_remaining_time=16.0,
+            )
+            tl6 = TrafficLightInfo.model_construct(
+                id="3", road_id="6", position=Vector3(20.23, -9.67, 0.0),
+                left_state=TrafficLightState.RED, left_remaining_time=16.0,
+                straight_state=TrafficLightState.RED, straight_remaining_time=16.0,
+                right_state=TrafficLightState.RED, right_remaining_time=16.0,
+            )
+            return [TrafficLightGroupInfo.model_construct(id="0", traffic_lights=[tl1, tl4, tl3, tl6])]
+
+        gantries = [
+            _make_obs(-1, ObstacleType.STATIC, x=-20.23, y=9.67, ori_z_deg=90.0, length=0.4, width=10.6),
+            _make_obs(-1, ObstacleType.STATIC, x=9.67, y=20.22, ori_z_deg=180.0, length=10.6, width=0.4),
+        ]
+        dt = 1.0 / 30.0
+        # Test BOTH real Group-2 slow-spool re-launch (GreenNoEntry f=491..560) AND Group-1 high-gain re-launch!
+        for tag, grp, hold_s, slow_relaunch in (("G2_real_relaunch", 2, 0.85, True), ("G1_highgain_relaunch", 1, 0.10, False)):
+            ctrl = GreenNoEntryController()
+            ctrl.on_start(static)
+            step, st = self._make_round6_metacar_twin(group=grp, spawn_hold_s=hold_s)
+            x, y, oz, v = -5.59, 39.27, 90.0, 0.0
+            min_y_red = 999.0
+            cross_after_green = -1.0
+            had_park = False
+            spool_rl = 0
+            fw_rl = 0.0
+            max_a = 0.0
+            for f in range(1200):
+                t = f * dt
+                if t < 5.9:
+                    tlg = _make_tl(TrafficLightState.GREEN, 5.9 - t)
+                    obs_l = gantries + [_make_obs(50, ObstacleType.CAR, x=-5.59, y=-15.0, ori_z_deg=90.0, length=4.5, width=1.9)]
+                elif t < 15.9:
+                    tlg = _make_tl(TrafficLightState.RED, 15.9 - t)
+                    obs_l = gantries
+                elif t < 25.9:
+                    tlg = _make_tl(TrafficLightState.GREEN, 25.9 - t)
+                    obs_l = gantries
+                else:
+                    tlg = _make_tl(TrafficLightState.RED, 35.9 - t)
+                    obs_l = gantries
+                vc = ctrl.step(
+                    _make_msg(x, y, ori_z_deg=oz, speed=v, obstacles=obs_l, end_point=(-5.59, -29.73, 0.0), used_time=t, traffic_light_groups=tlg),
+                    [],
+                    dt=dt,
+                )
+                if vc.gear == GearMode.PARKING:
+                    had_park = True
+                    spool_rl = 0
+                    fw_rl = 0.0
+                if slow_relaunch and had_park and vc.gear == GearMode.DRIVE and v < 0.70:
+                    eff_th = st["th_pipe"][0]
+                    eff_br = st["br_pipe"][0]
+                    st["th_pipe"].append(float(vc.throttle))
+                    st["br_pipe"].append(float(vc.brake))
+                    if eff_th <= 0.0005:
+                        spool_rl = 0
+                        tgt = 0.0
+                    elif eff_th <= 0.0042:
+                        spool_rl += 1
+                        tgt = (220.0 * eff_th) if spool_rl >= 15 else 0.0
+                    else:
+                        spool_rl += 4
+                        tgt = (580.0 * (eff_th - 0.0025)) if spool_rl >= 6 else 0.0
+                    fw_rl += (dt / (0.08 + dt)) * (tgt - fw_rl)
+                    drag = 0.27 if v > 0.01 else 0.0
+                    a_brk = (38.0 * eff_br) if v > 0.02 else 0.0
+                    v_n = max(0.0, v + (fw_rl - a_brk - drag) * dt)
+                    a = (v_n - v) / dt
+                    v = v_n
+                    y -= v * dt
+                    st["broken_away"] = v >= 0.65
+                    st["flywheel_a"] = fw_rl
+                else:
+                    x, y, oz, v, a = step(x, y, oz, v, vc, dt=dt, t=t)
+                max_a = max(max_a, abs(a))
+                if t < 15.85:
+                    min_y_red = min(min_y_red, y)
+                if cross_after_green < 0.0 and y < 20.0:
+                    cross_after_green = t - 15.9
+                if y <= -29.0:
+                    break
+            self.assertGreater(min_y_red, 20.0, f"[{tag}] Entered blocked/red intersection! min_y={min_y_red:.2f}")
+            self.assertGreater(cross_after_green, 0.0, f"[{tag}] Stalled forever at green light! y={y:.2f}")
+            self.assertLess(cross_after_green, 6.0, f"[{tag}] Re-launch too slow: crossed after {cross_after_green:.2f}s of green")
+            self.assertLessEqual(y, -28.5, f"[{tag}] Did not reach endpoint! y={y:.2f}")
+            self.assertEqual(st["bad_kick_g2"], 0, f"[{tag}] Fired kickdown into 2nd gear!")
+            self.assertLess(max_a, 4.5, f"[{tag}] Peak |a|={max_a:.2f} >= 4.5 m/s^2")
+
 
 if __name__ == "__main__":
     unittest.main()

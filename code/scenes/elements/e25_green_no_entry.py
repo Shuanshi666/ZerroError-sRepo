@@ -133,7 +133,14 @@ class GreenNoEntryController(BaseSceneController):
         lane_match = match_ego_to_lane(ego_x, ego_y, roads, ego_yaw_rad=ego_yaw) if roads else None
         road_id = lane_match.road.id if lane_match else None
 
-        projected = project_obstacles(msg.obstacles, self.ref_path, ego_s, speed, ego_length=ego_len)
+        projected = project_obstacles(
+            msg.obstacles,
+            self.ref_path,
+            ego_s,
+            speed,
+            ego_length=ego_len,
+            traffic_light_groups=msg.traffic_light_groups,
+        )
         lead = find_lead_vehicle(projected, speed, ego_length=ego_len, cfg=self.config.perception)
         vrus = find_vulnerable_road_users(projected, cfg=self.config.perception)
 

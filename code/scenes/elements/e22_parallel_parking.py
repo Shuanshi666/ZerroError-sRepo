@@ -182,7 +182,16 @@ class ParallelParkingController(BaseSceneController):
                 )
             if slot is not None:
                 roads = self.static_data.roads if self.static_data else None
-                self.parking.start(ego_x, ego_y, ego_yaw, slot, ego_z=ego_z, roads=roads, obstacles=msg.obstacles)
+                self.parking.start(
+                    ego_x,
+                    ego_y,
+                    ego_yaw,
+                    slot,
+                    ego_z=ego_z,
+                    roads=roads,
+                    obstacles=msg.obstacles,
+                    approach_lon=self.lon,
+                )
                 self._parking_active = True
                 logger.info(
                     "Engaged PARALLEL parking for slot (%.2f, %.2f), yaw=%.1f deg",

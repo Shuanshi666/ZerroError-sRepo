@@ -1435,6 +1435,7 @@ class ParkingController:
         speed: float,
         dt: float = 0.05,
         obstacles: Sequence[ObstacleInfo] | None = None,
+        actual_gear: GearMode | None = None,
     ) -> VehicleControl:
         """Advance parking state machine and return VehicleControl."""
         if self.plan is None or self.slot is None:
@@ -1472,6 +1473,7 @@ class ParkingController:
                 stop_distance=stop_d,
                 slope_rad=self.slot.slope_rad,
                 reverse=False,
+                actual_gear=actual_gear,
             )
             ready_to_enter = (
                 ((rem_app <= 0.30 or dist <= 0.40) and abs(speed) <= 0.15)
@@ -1541,6 +1543,7 @@ class ParkingController:
                 stop_distance=stop_d_arc,
                 slope_rad=self.slot.slope_rad,
                 reverse=is_rev,
+                actual_gear=actual_gear,
             )
             aligned_early = (
                 not needs_stop_at_arc_end
@@ -1644,6 +1647,7 @@ class ParkingController:
                 stop_distance=stop_d_str,
                 slope_rad=self.slot.slope_rad,
                 reverse=step_reverse,
+                actual_gear=actual_gear,
             )
             in_slot_hold = (
                 lon_out.state == LongitudinalState.HOLD
