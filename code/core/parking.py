@@ -1618,17 +1618,23 @@ class ParkingController:
             yaw_err = abs(angle_diff(gyaw, ego_yaw_rad))
 
             # Result-oriented early lock for SLOPE_PARALLEL: once all 4 corners of the ego vehicle
-            # are strictly inside the parking bay lines with clean alignment, stop climbing immediately
-            # and lock PARKING (avoids unnecessary uphill crawl/rollback spikes on 10 deg hills!).
+            # are strictly inside the real 5.5x2.5 parking bay lines with clean alignment, stop climbing
+            # immediately and lock PARKING (avoids unnecessary uphill crawl/rollback spikes on 10 deg hills!).
             if self.slot.parking_type == ParkingType.SLOPE_PARALLEL and not self._slope_slot_latched:
-                if yaw_err <= math.radians(4.5) and self._is_ego_inside_slot(
+                eff_l_slot = float(ego_length) if (ego_length is not None and ego_length > 1.0) else self.core_cfg.vehicle.length
+                eff_w_slot = float(ego_width) if (ego_width is not None and ego_width > 0.5) else self.core_cfg.vehicle.width
+                # Adapt safety margins to real vehicle-to-bay clearance (MetaCar ego is 4.81x2.18 in 5.5x2.5,
+                # leaving only 0.16 m lateral slack per side; fixed 0.14/0.08 prevented latching at f=1245!).
+                marg_w = clamp(0.15 * (self.slot.width - eff_w_slot), 0.03, 0.08)
+                marg_l = 0.045 if eff_w_slot > 2.0 else 0.17
+                if speed >= -0.05 and yaw_err <= math.radians(4.5) and self._is_ego_inside_slot(
                     ego_x,
                     ego_y,
                     ego_yaw_rad,
                     ego_length=ego_length,
                     ego_width=ego_width,
-                    margin_l=0.14,
-                    margin_w=0.08,
+                    margin_l=marg_l,
+                    margin_w=marg_w,
                 ):
                     self._slope_slot_latched = True
 

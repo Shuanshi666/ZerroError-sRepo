@@ -185,11 +185,13 @@ class GreenNoEntryController(BaseSceneController):
                 if target_stop <= 0.25 and speed <= 0.20:
                     force_hold = True
             elif self._waiting_for_clear:
-                # Confirm exit remains clear briefly before crossing the stop line
+                # Confirm exit remains clear briefly before crossing the stop line.
+                # Only hold PARKING if already at standstill near the line — never slam a gently rolling
+                # vehicle into 1-frame PARKING -> 9-frame NEUTRAL after the light is already GREEN & clear!
                 self._clear_confirm_timer += dt
                 if self._clear_confirm_timer < 0.15:
                     stop_dist = target_stop
-                    if target_stop <= 0.3 and speed <= 0.25:
+                    if target_stop <= 0.12 and speed <= 0.05:
                         force_hold = True
                 else:
                     self._waiting_for_clear = False
@@ -214,6 +216,7 @@ class GreenNoEntryController(BaseSceneController):
             dt=dt,
             lane_match=lane_match,
         )
+        act_gear = msg.main_vehicle.gear if msg.main_vehicle else None
         lon_out = self.lon.compute(
             ego_speed=speed,
             dt=dt,
@@ -224,6 +227,7 @@ class GreenNoEntryController(BaseSceneController):
             stop_distance=stop_dist,
             slope_rad=slope_rad,
             force_hold=force_hold,
+            actual_gear=act_gear,
         )
 
         state_sig = f"{tl_dec.reason}|{tl_dec.light_state}|wait={self._waiting_for_clear}"
