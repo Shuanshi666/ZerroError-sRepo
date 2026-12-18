@@ -1,0 +1,280 @@
+"""Unified `metacar_multiagent.ScenarioTaskAPI` runner with 20 Hz heartbeat, dual connection modes & telemetry."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import csv
+import logging
+import math
+from pathlib import Path
+import time
+from typing import Mapping
+
+from metacar import VehicleControl
+from metacar_multiagent import (
+    MultiVehicleSceneStaticData,
+    ScenarioAPIError,
+    ScenarioConnectionError,
+    ScenarioObservation,
+    ScenarioTaskAPI,
+    ScenarioTaskDefinition,
+    ScenarioTaskState,
+    ScenarioVehicleState,
+)
+
+logger = logging.getLogger(__name__)
+_LOGS_DIR = Path(__file__).resolve().parents[2] / "logs"
+
+
+class BaseMultiAgentCoordinator(ABC):
+    """Abstract coordinator interface for multi-vehicle MetaCar scenarios."""
+
+    @abstractmethod
+    def on_start(
+        self,
+        api: ScenarioTaskAPI,
+        static_data: MultiVehicleSceneStaticData,
+        task_def: ScenarioTaskDefinition,
+    ) -> None:
+        """Initialize road graph, fleet controllers, and task assignments once connected."""
+
+    @abstractmethod
+    def step(
+        self,
+        api: ScenarioTaskAPI,
+        task_state: ScenarioTaskState,
+        states: Mapping[str, ScenarioVehicleState],
+        observations: Mapping[str, ScenarioObservation],
+        dt: float,
+        elapsed_s: float,
+    ) -> tuple[dict[str, VehicleControl], bool]:
+        """Compute controls for all vehicles and return `(controls_by_vid, is_episode_done)`."""
+
+
+class MultiAgentRunner:
+    """Robust 20 Hz multi-agent execution loop with dual connect/listen support and diagnostic logs."""
+
+    def __init__(
+        self,
+        coordinator: BaseMultiAgentCoordinator,
+        api: ScenarioTaskAPI | None = None,
+        host: str = "127.0.0.1",
+        port: int = 9100,
+        listen: bool = False,
+        target_hz: float = 20.0,
+        max_duration_s: float = 610.0,
+    ) -> None:
+        self.coordinator = coordinator
+        self.api = api or ScenarioTaskAPI(host=host, port=port, timeout=3.0, listen=listen)
+        self.target_dt = 1.0 / max(5.0, float(target_hz))
+        self.max_duration_s = float(max_duration_s)
+
+    def _dump_initial_diagnostics(
+        self,
+        static_data: MultiVehicleSceneStaticData,
+        task_def: ScenarioTaskDefinition,
+        observations: Mapping[str, ScenarioObservation],
+    ) -> None:
+        logger.info(
+            "MultiAgent Task: id=%s name=%s problem=%s seed=%d roads=%d vehicles=%d static_objs=%d sig_approaches=%d",
+            task_def.scenario_id,
+            task_def.scenario_name,
+            task_def.problem_type,
+            task_def.instance_seed,
+            len(static_data.roads),
+            len(static_data.vehicles),
+            len(static_data.static_objects),
+            len(static_data.traffic_signal_approaches),
+        )
+        for v in static_data.vehicles:
+            logger.info(
+                "  Vehicle id=%s role=%s size=(%.2fx%.2fx%.2f) vmax=%.2f m/s",
+                v.vehicle_id,
+                v.role,
+                v.length_m,
+                v.width_m,
+                v.height_m,
+                v.maximum_speed_mps,
+            )
+        for obj in task_def.shared_task_objects:
+            pos_str = (
+                f"({obj.position.x:.1f},{obj.position.y:.1f})"
+                if obj.position is not None
+                else "hidden"
+            )
+            logger.info(
+                "  SharedObj id=%s type=%s state=%s lv=%s pos=%s roads=%s",
+                obj.object_id,
+                obj.object_type,
+                obj.state,
+                obj.information_level,
+                pos_str,
+                obj.road_ids,
+            )
+        for vid, obs in observations.items():
+            vis_desc = [
+                f"{o.object_id}[{o.object_type},d={o.distance_m:.1f},st={o.state},hint={o.hint!r},tok={'Y' if o.observation_token else 'N'}]"
+                for o in (obs.visible_objects or [])[:8]
+            ]
+            logger.info(
+                "  Frame0 Obs %s: vis[%d]=%s | obs=%d | tsignals=%d",
+                vid,
+                len(obs.visible_objects),
+                "; ".join(vis_desc),
+                len(obs.obstacles),
+                len(obs.traffic_signals),
+            )
+
+    def run(self) -> int:
+        """Connect, run control/interaction loop until completion or disconnect, return tick count."""
+        _LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        coord_name = self.coordinator.__class__.__name__
+        csv_path = _LOGS_DIR / f"{coord_name}_latest.csv"
+        diag_path = _LOGS_DIR / f"{coord_name}_diag.txt"
+
+        diag_handler = logging.FileHandler(diag_path, mode="w", encoding="utf-8")
+        diag_handler.setLevel(logging.INFO)
+        diag_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        root_logger = logging.getLogger()
+        root_logger.addHandler(diag_handler)
+
+        ticks = 0
+        vehicle_ids: list[str] = []
+        csv_file = csv_path.open("w", newline="", encoding="utf-8")
+        writer = csv.writer(csv_file)
+        writer.writerow(
+            [
+                "tick",
+                "elapsed_s",
+                "dt",
+                "vehicle_id",
+                "pos_x",
+                "pos_y",
+                "ori_z",
+                "speed_mps",
+                "accel_est",
+                "cmd_th",
+                "cmd_br",
+                "cmd_st",
+                "cmd_gear",
+                "phase",
+                "signals_ok",
+                "owner",
+            ]
+        )
+
+        prev_speeds: dict[str, float] = {}
+        try:
+            with self.api as api:
+                static_data = api.get_scene_static_data()
+                task_def = api.announced_task or api.get_task()
+                vehicle_ids = [v.vehicle_id for v in static_data.vehicles] or api.get_vehicle_ids()
+
+                self.coordinator.on_start(api, static_data, task_def)
+
+                t_start = time.monotonic()
+                t_prev = t_start
+                dumped_frame0 = False
+
+                while True:
+                    now = time.monotonic()
+                    elapsed_s = now - t_start
+                    if elapsed_s > self.max_duration_s:
+                        logger.warning("Reached max_duration_s=%.1f; stopping.", self.max_duration_s)
+                        break
+
+                    dt = max(0.01, min(0.20, now - t_prev)) if ticks > 0 else self.target_dt
+                    t_prev = now
+
+                    try:
+                        task_state = api.get_task_state()
+                        state_list = api.get_vehicle_states()
+                        states = {s.vehicle_id: s for s in state_list}
+                        observations = {vid: api.get_observation(vid) for vid in states}
+                    except ScenarioConnectionError as exc:
+                        logger.info("MultiAgent simulation disconnected cleanly: %s", exc)
+                        break
+                    except ScenarioAPIError as exc:
+                        logger.warning("Transient API query error: %s", exc)
+                        time.sleep(0.05)
+                        continue
+
+                    if not dumped_frame0:
+                        dumped_frame0 = True
+                        self._dump_initial_diagnostics(static_data, task_def, observations)
+
+                    controls, done = self.coordinator.step(api, task_state, states, observations, dt, elapsed_s)
+
+                    # Ensure every active vehicle receives a heartbeat control command
+                    for vid in states:
+                        if vid not in controls:
+                            controls[vid] = VehicleControl(brake=1.0)
+
+                    try:
+                        api.set_vehicle_controls(controls)
+                    except ScenarioConnectionError as exc:
+                        logger.info("MultiAgent control channel closed: %s", exc)
+                        break
+                    except ScenarioAPIError as exc:
+                        logger.warning("Transient set_vehicle_controls error: %s", exc)
+
+                    for vid, st in states.items():
+                        vc = controls[vid]
+                        prev_v = prev_speeds.get(vid, float(st.speed_mps))
+                        acc = (float(st.speed_mps) - prev_v) / max(dt, 1e-3)
+                        prev_speeds[vid] = float(st.speed_mps)
+                        writer.writerow(
+                            [
+                                ticks,
+                                f"{elapsed_s:.3f}",
+                                f"{dt:.4f}",
+                                vid,
+                                f"{float(st.pose.pos_x):.2f}",
+                                f"{float(st.pose.pos_y):.2f}",
+                                f"{float(st.pose.ori_z):.1f}",
+                                f"{float(st.speed_mps):.2f}",
+                                f"{acc:.2f}",
+                                f"{vc.throttle:.3f}",
+                                f"{vc.brake:.3f}",
+                                f"{vc.steering:.3f}",
+                                vc.gear.name,
+                                task_state.phase,
+                                f"{task_state.verified_signal_count}/{task_state.total_signal_count}",
+                                task_state.intersection_owner,
+                            ]
+                        )
+
+                    ticks += 1
+                    if ticks % 100 == 0:
+                        logger.info(
+                            "[Tick %d t=%.1fs] phase=%s sig=%d/%d rb_act=%s owner=%s",
+                            ticks,
+                            elapsed_s,
+                            task_state.phase,
+                            task_state.verified_signal_count,
+                            task_state.total_signal_count,
+                            task_state.roadblock_active,
+                            task_state.intersection_owner or "-",
+                        )
+
+                    if done:
+                        logger.info("Coordinator signaled completion at t=%.2fs (ticks=%d).", elapsed_s, ticks)
+                        break
+
+                    loop_dur = time.monotonic() - now
+                    sleep_s = self.target_dt - loop_dur
+                    if sleep_s > 0.002:
+                        time.sleep(sleep_s)
+
+                # Cleanly park all vehicles before exit
+                if vehicle_ids:
+                    try:
+                        api.stop_vehicles(vehicle_ids)
+                    except ScenarioAPIError:
+                        pass
+        finally:
+            csv_file.close()
+            root_logger.removeHandler(diag_handler)
+            diag_handler.close()
+
+        return ticks

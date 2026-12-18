@@ -1,27 +1,22 @@
 """VLA Task 1: Text Navigation and Normative Parking (文本导航与规范停车).
 
-Implements the complete end-to-end VLA text navigation pipeline:
-1. Reads signboard instructions from ego RGB cameras using local RapidOCR + multi-frame voting.
-2. Parses Chinese instructions into `VLATextOutput` (`ocr_text`, `time_phrase`, `location_phrase`,
-   `action_phrase`) aligned with Competition Appendix 3 Table 11 and publishes `VLAExtensionOutput`.
-3. Resolves destination from `static_data.vla_extension` (`buildings` / `regions`) or
-   unoccupied `PARKING_SLOT` obstacles.
-4. Plans a collision-free 2D grid A* trajectory avoiding buildings, restricted zones, and static
-   obstacles (with automatic dynamic replanning if blocked).
-5. Strictly enforces VLA safety rules: speed <= min(instruction_limit, 30 km/h), |a| <= 5 m/s^2,
-   zero collisions, and normative standstill/bay parking upon arrival.
+Upgraded end-to-end controller:
+1. Multi-camera + perspective-rectified signboard OCR + multi-frame voting (`VLATextOutput`).
+2. Full TC + ABS longitudinal supervision (`actual_gear`, `steering_cmd`, real `4.81 x 2.18 m`
+   ego dimensions, and `approach_lon` plant-ID handoff into `ParkingController`).
+3. Turn-penalized 2D A* with progressive clearance fallback (never cuts blindly through buildings),
+   compound "empty slot near building" support, and automatic VERTICAL/PARALLEL slot typing.
+4. Strict safety enforcement: speed <= min(instruction_limit, 30 km/h), |a| <= 5 m/s^2, zero collisions.
 """
 
 from __future__ import annotations
 
 import argparse
-import heapq
 import logging
 import math
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 
@@ -30,13 +25,7 @@ if str(_CODE_DIR) not in sys.path:
     sys.path.insert(0, str(_CODE_DIR))
 
 from metacar import (  # noqa: E402
-    BuildingInfo,
     CameraFrame,
-    GearMode,
-    ObstacleInfo,
-    ObstacleType,
-    RegionInfo,
-    RegionType,
     SceneStaticData,
     SimCarMsg,
     VehicleControl,
@@ -52,40 +41,34 @@ from core import (  # noqa: E402
     ParkingController,
     ParkingPhase,
     ParkingSlot,
-    ParkingType,
     ReferencePath,
     SingleVehicleRunner,
-    build_reference_path,
     extract_reference_path,
     find_lead_vehicle,
     find_vulnerable_road_users,
     metacar_ori_z_to_yaw,
     obb_distance,
-    obb_intersects,
     project_obstacles,
-    world_to_ego,
 )
+from scenes.vla.vla_camera_projection import CropCollector  # noqa: E402
 from scenes.vla.vla_perception import (  # noqa: E402
     OCRStabilizer,
     ParsedInstruction,
     SignboardOCR,
+    detect_signboard_crops,
     is_valid_navigation_instruction,
     match_building,
     parse_navigation_instruction,
 )
+from scenes.vla.vla_planner import (  # noqa: E402
+    NON_BLOCKING_OBS_TYPES,
+    compute_building_entrance_goal,
+    find_nearest_empty_vla_slot,
+    obstacle_to_obb,
+    plan_vla_grid_path,
+)
 
 logger = logging.getLogger(__name__)
-
-_NON_BLOCKING_OBS_TYPES = frozenset(
-    {
-        ObstacleType.PARKING_SLOT,
-        ObstacleType.ROAD_MARK,
-        ObstacleType.TRAFFIC_SIGN,
-        ObstacleType.TRAFFIC_LIGHT,
-        ObstacleType.SPEED_LIMIT_SIGN,
-    }
-)
-_OCCUPIED_TOKENS = ("occupied", "restricted", "unavailable", "disabled", "no_parking", "false")
 
 
 class VLANavState(Enum):
@@ -100,17 +83,17 @@ class VLANavState(Enum):
 
 def _build_vla_config() -> CoreConfig:
     cfg = CoreConfig()
-    # VLA universal rule: hard cap 30 km/h (8.33 m/s); cruise safely around 25-27 km/h
+    # VLA universal rule: hard cap 30 km/h (8.33 m/s); safe cruise target ~27.0 km/h for <40s bonus
     cfg.vehicle.max_speed_mps = 30.0 / 3.6
-    cfg.vehicle.default_cruise_margin_mps = 0.85
-    cfg.lateral.k_lookahead = 0.65
+    cfg.vehicle.default_cruise_margin_mps = 0.65
+    cfg.lateral.k_lookahead = 0.62
     cfg.lateral.min_lookahead = 3.2
     cfg.lateral.max_lookahead = 16.0
-    cfg.lateral.pure_pursuit_weight = 0.68
-    cfg.longitudinal.comfort_decel = 1.6
-    cfg.longitudinal.max_lat_accel = 1.8
+    cfg.lateral.pure_pursuit_weight = 0.65
+    cfg.longitudinal.comfort_decel = 1.65
+    cfg.longitudinal.max_lat_accel = 1.85
     cfg.longitudinal.precision_stop_enter_dist = 10.0
-    cfg.longitudinal.precision_stop_tol = 0.30
+    cfg.longitudinal.precision_stop_tol = 0.25
     cfg.longitudinal.hold_duration_sec = 5.3
     cfg.parking.approach_speed = 2.6
     cfg.parking.reverse_speed = 1.4
@@ -118,373 +101,6 @@ def _build_vla_config() -> CoreConfig:
     cfg.parking.position_tol = 0.18
     cfg.parking.hold_duration_sec = 5.2
     return cfg
-
-
-def _building_to_obb(bld: BuildingInfo) -> OBB2D:
-    return OBB2D(
-        cx=float(bld.pos_x),
-        cy=float(bld.pos_y),
-        yaw=metacar_ori_z_to_yaw(float(bld.ori_z)),
-        length=max(float(bld.length), 2.0),
-        width=max(float(bld.width), 2.0),
-    )
-
-
-def _region_to_obb(reg: RegionInfo) -> OBB2D:
-    return OBB2D(
-        cx=float(reg.pos_x),
-        cy=float(reg.pos_y),
-        yaw=metacar_ori_z_to_yaw(float(reg.ori_z)),
-        length=max(float(reg.length), 2.0),
-        width=max(float(reg.width), 2.0),
-    )
-
-
-def _point_in_obb_margin(x: float, y: float, obb: OBB2D, margin: float = 0.0) -> bool:
-    ex, ey = world_to_ego(x, y, obb.cx, obb.cy, obb.yaw)
-    return abs(ex) <= 0.5 * obb.length + margin and abs(ey) <= 0.5 * obb.width + margin
-
-
-def compute_building_entrance_goal(
-    building: BuildingInfo,
-    ego_x: float,
-    ego_y: float,
-    all_buildings: Sequence[BuildingInfo] = (),
-    regions: Sequence[RegionInfo] = (),
-    obstacles: Sequence[ObstacleInfo] = (),
-    clearance_m: float = 3.2,
-) -> tuple[float, float]:
-    """Compute a safe, unobstructed stopping point inside the 8m x 8m doorway zone of a building."""
-    obb = _building_to_obb(building)
-    hl = 0.5 * obb.length + clearance_m
-    hw = 0.5 * obb.width + clearance_m
-    c = math.cos(obb.yaw)
-    s = math.sin(obb.yaw)
-
-    # 4 face centers outside the building perimeter (+x, -x, +y, -y in building frame)
-    local_candidates = [(hl, 0.0), (-hl, 0.0), (0.0, hw), (0.0, -hw)]
-    world_candidates = [
-        (obb.cx + lx * c - ly * s, obb.cy + lx * s + ly * c)
-        for lx, ly in local_candidates
-    ]
-
-    other_obbs = [_building_to_obb(b) for b in all_buildings if b.id != building.id]
-    restricted_obbs = [_region_to_obb(r) for r in regions if r.type == RegionType.RESTRICTED_PARKING]
-
-    best_pt: tuple[float, float] | None = None
-    best_cost = float("inf")
-    for wx, wy in world_candidates:
-        blocked = any(_point_in_obb_margin(wx, wy, b_obb, margin=1.5) for b_obb in other_obbs)
-        if not blocked:
-            blocked = any(_point_in_obb_margin(wx, wy, r_obb, margin=0.5) for r_obb in restricted_obbs)
-        if not blocked:
-            for obs in obstacles:
-                if obs.type in _NON_BLOCKING_OBS_TYPES:
-                    continue
-                if math.hypot(obs.pos_x - wx, obs.pos_y - wy) < 2.5:
-                    blocked = True
-                    break
-        dist = math.hypot(wx - ego_x, wy - ego_y)
-        cost = dist + (1000.0 if blocked else 0.0)
-        if cost < best_cost:
-            best_cost = cost
-            best_pt = (wx, wy)
-
-    return best_pt if best_pt is not None else (obb.cx, obb.cy)
-
-
-def find_nearest_empty_vla_slot(
-    ego_x: float,
-    ego_y: float,
-    regions: Sequence[RegionInfo],
-    obstacles: Sequence[ObstacleInfo],
-    near_point: tuple[float, float] | None = None,
-) -> ParkingSlot | None:
-    """Locate the closest unoccupied parking slot from PARKING_SLOT obstacles or NORMAL_PARKING regions."""
-    ref_x, ref_y = near_point if near_point is not None else (ego_x, ego_y)
-    restricted_obbs = [_region_to_obb(r) for r in regions if r.type == RegionType.RESTRICTED_PARKING]
-
-    blocking_obbs: list[OBB2D] = []
-    for obs in obstacles:
-        if obs.type in _NON_BLOCKING_OBS_TYPES:
-            continue
-        blocking_obbs.append(
-            OBB2D(
-                cx=float(obs.pos_x),
-                cy=float(obs.pos_y),
-                yaw=metacar_ori_z_to_yaw(float(obs.ori_z)),
-                length=max(float(obs.length), 0.8),
-                width=max(float(obs.width), 0.8),
-            )
-        )
-
-    candidates: list[tuple[float, ParkingSlot]] = []
-
-    # 1. Explicit PARKING_SLOT obstacles
-    for obs in obstacles:
-        if obs.type != ObstacleType.PARKING_SLOT:
-            continue
-        info = (obs.extra_info or "").lower()
-        if any(tok in info for tok in _OCCUPIED_TOKENS):
-            continue
-        slot_yaw = metacar_ori_z_to_yaw(float(obs.ori_z))
-        slot_len = max(float(obs.length), 5.2)
-        slot_w = max(float(obs.width), 2.4)
-        slot_obb = OBB2D(float(obs.pos_x), float(obs.pos_y), slot_yaw, slot_len * 0.85, slot_w * 0.85)
-        if any(obb_intersects(slot_obb, b) for b in blocking_obbs):
-            continue
-        if any(obb_intersects(slot_obb, r) for r in restricted_obbs):
-            continue
-        _, ey = world_to_ego(ego_x, ego_y, float(obs.pos_x), float(obs.pos_y), slot_yaw)
-        dist = math.hypot(float(obs.pos_x) - ref_x, float(obs.pos_y) - ref_y)
-        candidates.append(
-            (
-                dist,
-                ParkingSlot(
-                    center_x=float(obs.pos_x),
-                    center_y=float(obs.pos_y),
-                    center_z=float(obs.pos_z),
-                    yaw_rad=slot_yaw,
-                    length=slot_len,
-                    width=slot_w,
-                    parking_type=ParkingType.VERTICAL,
-                    entry_side=1 if ey >= 0.0 else -1,
-                ),
-            )
-        )
-
-    # 2. VLA RegionType.NORMAL_PARKING regions (may hold a single bay or a row of bays)
-    for reg in regions:
-        if reg.type != RegionType.NORMAL_PARKING:
-            continue
-        reg_yaw = metacar_ori_z_to_yaw(float(reg.ori_z))
-        reg_len = max(float(reg.length), 5.2)
-        reg_w = max(float(reg.width), 2.4)
-
-        # If region is single-bay sized, test center directly; if wider/longer lot, subdivide into bay grid
-        sub_centers: list[tuple[float, float, float, float, float]] = []
-        if reg_len <= 8.0 and reg_w <= 4.2:
-            sub_centers.append((float(reg.pos_x), float(reg.pos_y), reg_yaw, reg_len, reg_w))
-        else:
-            # Subdivide along longer axis with standard 2.7 m bay pitch
-            c = math.cos(reg_yaw)
-            s = math.sin(reg_yaw)
-            if reg_w > reg_len:
-                n_bays = max(1, int(reg_w // 2.8))
-                step = reg_w / n_bays
-                for i in range(n_bays):
-                    ly = -0.5 * reg_w + (i + 0.5) * step
-                    sub_centers.append((reg.pos_x - ly * s, reg.pos_y + ly * c, reg_yaw, min(reg_len, 5.5), min(step, 2.7)))
-            else:
-                n_bays = max(1, int(reg_len // 5.8))
-                step = reg_len / n_bays
-                for i in range(n_bays):
-                    lx = -0.5 * reg_len + (i + 0.5) * step
-                    sub_centers.append((reg.pos_x + lx * c, reg.pos_y + lx * s, reg_yaw, min(step, 5.8), min(reg_w, 2.7)))
-
-        for cx, cy, syaw, slen, sw in sub_centers:
-            bay_obb = OBB2D(cx, cy, syaw, slen * 0.85, sw * 0.85)
-            if any(obb_intersects(bay_obb, b) for b in blocking_obbs):
-                continue
-            if any(obb_intersects(bay_obb, r) for r in restricted_obbs):
-                continue
-            _, ey = world_to_ego(ego_x, ego_y, cx, cy, syaw)
-            dist = math.hypot(cx - ref_x, cy - ref_y)
-            candidates.append(
-                (
-                    dist,
-                    ParkingSlot(
-                        center_x=cx,
-                        center_y=cy,
-                        center_z=float(reg.pos_z),
-                        yaw_rad=syaw,
-                        length=slen,
-                        width=sw,
-                        parking_type=ParkingType.VERTICAL,
-                        entry_side=1 if ey >= 0.0 else -1,
-                    ),
-                )
-            )
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
-
-
-def plan_vla_grid_path(
-    start_xy: tuple[float, float],
-    goal_xy: tuple[float, float],
-    buildings: Sequence[BuildingInfo] = (),
-    regions: Sequence[RegionInfo] = (),
-    obstacles: Sequence[ObstacleInfo] = (),
-    resolution: float = 1.0,
-    ego_radius: float = 1.45,
-) -> ReferencePath:
-    """Plan a smooth collision-free 2D path using 8-connected A* + line-of-sight pruning."""
-    sx, sy = start_xy
-    gx, gy = goal_xy
-
-    # Collect obstacle OBBs (buildings + static vehicles/obstacles + restricted zones)
-    static_obbs: list[tuple[OBB2D, float]] = []
-    for bld in buildings:
-        static_obbs.append((_building_to_obb(bld), ego_radius + 0.4))
-    for reg in regions:
-        if reg.type == RegionType.RESTRICTED_PARKING:
-            static_obbs.append((_region_to_obb(reg), ego_radius * 0.6))
-    for obs in obstacles:
-        if obs.type in _NON_BLOCKING_OBS_TYPES:
-            continue
-        if math.hypot(obs.vel_x, obs.vel_y) > 0.5:
-            continue
-        # Do not block the immediate goal or start point with distant noise
-        if math.hypot(obs.pos_x - gx, obs.pos_y - gy) < 1.2:
-            continue
-        obs_obb = OBB2D(
-            cx=float(obs.pos_x),
-            cy=float(obs.pos_y),
-            yaw=metacar_ori_z_to_yaw(float(obs.ori_z)),
-            length=max(float(obs.length), 0.8),
-            width=max(float(obs.width), 0.8),
-        )
-        static_obbs.append((obs_obb, ego_radius + 0.25))
-
-    def _is_point_blocked(px: float, py: float) -> bool:
-        for obb, margin in static_obbs:
-            if _point_in_obb_margin(px, py, obb, margin=margin):
-                return True
-        return False
-
-    def _segment_clear(p0: tuple[float, float], p1: tuple[float, float]) -> bool:
-        dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        steps = max(2, int(math.ceil(dist / (0.6 * resolution))))
-        for k in range(1, steps):
-            u = k / steps
-            px = p0[0] + u * (p1[0] - p0[0])
-            py = p0[1] + u * (p1[1] - p0[1])
-            if _is_point_blocked(px, py):
-                return False
-        return True
-
-    # Fast path: straight line is already completely unobstructed
-    if _segment_clear(start_xy, goal_xy):
-        pts = np.array([[sx, sy, 0.0], [gx, gy, 0.0]], dtype=np.float64)
-        return build_reference_path(pts, spacing=0.5, smooth_window=5)
-
-    # Bounding box for local A* search
-    xs = [sx, gx] + [obb.cx for obb, _ in static_obbs]
-    ys = [sy, gy] + [obb.cy for obb, _ in static_obbs]
-    pad = 22.0
-    min_x = min(xs) - pad
-    max_x = max(xs) + pad
-    min_y = min(ys) - pad
-    max_y = max(ys) + pad
-
-    nx = max(10, min(260, int(math.ceil((max_x - min_x) / resolution)) + 1))
-    ny = max(10, min(260, int(math.ceil((max_y - min_y) / resolution)) + 1))
-    res_x = (max_x - min_x) / max(nx - 1, 1)
-    res_y = (max_y - min_y) / max(ny - 1, 1)
-
-    def to_cell(x: float, y: float) -> tuple[int, int]:
-        ix = max(0, min(nx - 1, int(round((x - min_x) / res_x))))
-        iy = max(0, min(ny - 1, int(round((y - min_y) / res_y))))
-        return ix, iy
-
-    def to_world(ix: int, iy: int) -> tuple[float, float]:
-        return min_x + ix * res_x, min_y + iy * res_y
-
-    start_cell = to_cell(sx, sy)
-    goal_cell = to_cell(gx, gy)
-
-    # Pre-mark occupancy grid
-    blocked_grid = np.zeros((nx, ny), dtype=bool)
-    for obb, margin in static_obbs:
-        rad = 0.5 * math.hypot(obb.length, obb.width) + margin
-        ix0, iy0 = to_cell(obb.cx - rad, obb.cy - rad)
-        ix1, iy1 = to_cell(obb.cx + rad, obb.cy + rad)
-        for ix in range(ix0, ix1 + 1):
-            wx = min_x + ix * res_x
-            for iy in range(iy0, iy1 + 1):
-                wy = min_y + iy * res_y
-                if _point_in_obb_margin(wx, wy, obb, margin=margin):
-                    blocked_grid[ix, iy] = True
-
-    # Always keep start and goal cells traversable so A* can exit/enter cleanly
-    blocked_grid[start_cell] = False
-    blocked_grid[goal_cell] = False
-
-    neighbors = [
-        (1, 0, 1.0),
-        (-1, 0, 1.0),
-        (0, 1, 1.0),
-        (0, -1, 1.0),
-        (1, 1, math.sqrt(2.0)),
-        (1, -1, math.sqrt(2.0)),
-        (-1, 1, math.sqrt(2.0)),
-        (-1, -1, math.sqrt(2.0)),
-    ]
-
-    open_heap: list[tuple[float, float, tuple[int, int]]] = [(0.0, 0.0, start_cell)]
-    came_from: dict[tuple[int, int], tuple[int, int]] = {}
-    g_score: dict[tuple[int, int], float] = {start_cell: 0.0}
-    found = False
-    max_expansions = 18000
-    expansions = 0
-
-    while open_heap and expansions < max_expansions:
-        _, g_cur, cur = heapq.heappop(open_heap)
-        if cur == goal_cell:
-            found = True
-            break
-        if g_cur > g_score.get(cur, float("inf")) + 1e-6:
-            continue
-        expansions += 1
-        cx_i, cy_i = cur
-        for dx, dy, step_cost in neighbors:
-            nx_i, ny_i = cx_i + dx, cy_i + dy
-            if not (0 <= nx_i < nx and 0 <= ny_i < ny):
-                continue
-            if blocked_grid[nx_i, ny_i]:
-                continue
-            nxt = (nx_i, ny_i)
-            ng = g_cur + step_cost
-            if ng < g_score.get(nxt, float("inf")):
-                g_score[nxt] = ng
-                came_from[nxt] = cur
-                h = math.hypot(goal_cell[0] - nx_i, goal_cell[1] - ny_i)
-                heapq.heappush(open_heap, (ng + h, ng, nxt))
-
-    if not found:
-        pts = np.array([[sx, sy, 0.0], [gx, gy, 0.0]], dtype=np.float64)
-        return build_reference_path(pts, spacing=0.5, smooth_window=5)
-
-    # Reconstruct raw world waypoints
-    cells: list[tuple[int, int]] = [goal_cell]
-    cur = goal_cell
-    while cur in came_from:
-        cur = came_from[cur]
-        cells.append(cur)
-    cells.reverse()
-
-    raw_pts: list[tuple[float, float]] = [start_xy]
-    for cell in cells[1:-1]:
-        raw_pts.append(to_world(cell[0], cell[1]))
-    raw_pts.append(goal_xy)
-
-    # Line-of-sight string-pulling simplification for crisp, low-curvature driving
-    pruned: list[tuple[float, float]] = [raw_pts[0]]
-    anchor = 0
-    while anchor < len(raw_pts) - 1:
-        furthest = anchor + 1
-        for probe in range(len(raw_pts) - 1, anchor, -1):
-            if _segment_clear(raw_pts[anchor], raw_pts[probe]):
-                furthest = probe
-                break
-        pruned.append(raw_pts[furthest])
-        anchor = furthest
-
-    arr = np.array([[p[0], p[1], 0.0] for p in pruned], dtype=np.float64)
-    return build_reference_path(arr, spacing=0.5, smooth_window=7, smooth_passes=2)
 
 
 class VLATextNavigationController(BaseSceneController):
@@ -496,6 +112,7 @@ class VLATextNavigationController(BaseSceneController):
         ocr: SignboardOCR | None = None,
         instruction_override: str | None = None,
         ocr_interval_frames: int = 3,
+        collect_crops_dir: str | Path | None = None,
     ) -> None:
         super().__init__(config or _build_vla_config())
         self.lat_ctrl = LateralController(self.config.vehicle, self.config.lateral)
@@ -503,6 +120,7 @@ class VLATextNavigationController(BaseSceneController):
         self.parking = ParkingController(self.config)
         self.ocr = ocr or SignboardOCR(min_score=0.45, enhance_contrast=True)
         self.stabilizer = OCRStabilizer(window_size=6, min_votes=2, fuzzy_threshold=0.86)
+        self.collector = CropCollector(collect_crops_dir)
         self._instruction_override = instruction_override
         self._ocr_interval = max(1, ocr_interval_frames)
 
@@ -515,6 +133,7 @@ class VLATextNavigationController(BaseSceneController):
         self._scan_elapsed: float = 0.0
         self._blocked_timer: float = 0.0
         self._last_vla_output: VLAExtensionOutput | None = None
+        self._logged_sensors: bool = False
 
     def on_start(self, static_data: SceneStaticData) -> None:
         super().on_start(static_data)
@@ -532,6 +151,16 @@ class VLATextNavigationController(BaseSceneController):
         self._scan_elapsed = 0.0
         self._blocked_timer = 0.0
         self._last_vla_output = None
+        self._logged_sensors = False
+
+        vla_ext = static_data.vla_extension if static_data else None
+        if vla_ext is not None:
+            logger.info(
+                "VLA-T1 Static: %d buildings (%s), %d regions",
+                len(vla_ext.buildings),
+                ", ".join(b.name for b in vla_ext.buildings[:8]),
+                len(vla_ext.regions),
+            )
 
         if self._instruction_override:
             self._lock_instruction(self._instruction_override)
@@ -542,7 +171,7 @@ class VLATextNavigationController(BaseSceneController):
         self._last_vla_output = VLAExtensionOutput(text_info=parsed.to_vla_text_output())
         self.state = VLANavState.PLAN_ROUTE
         logger.info(
-            "VLA Instruction locked: ocr='%s' | time='%s' | loc='%s' | act='%s' | v_lim=%.1f km/h | empty_slot=%s",
+            "VLA-T1 Instruction locked: ocr='%s' | time='%s' | loc='%s' | act='%s' | v_lim=%.1f km/h | empty_slot=%s",
             parsed.ocr_text,
             parsed.time_phrase,
             parsed.location_phrase,
@@ -551,43 +180,59 @@ class VLATextNavigationController(BaseSceneController):
             parsed.requires_empty_slot,
         )
 
-    def _select_front_frame(self, frames: list[CameraFrame]) -> np.ndarray | None:
+    @staticmethod
+    def _ordered_camera_frames(frames: list[CameraFrame]) -> list[tuple[str, np.ndarray]]:
         if not frames:
-            return None
+            return []
+        front: list[tuple[str, np.ndarray]] = []
+        other: list[tuple[str, np.ndarray]] = []
         for f in frames:
-            fid = (getattr(f, "id", "") or "").lower()
-            if "front" in fid or "main" in fid or "center" in fid:
-                return f.frame
-        return frames[0].frame
+            img = getattr(f, "frame", None)
+            if img is None or img.size == 0:
+                continue
+            fid = str(getattr(f, "id", "") or "")
+            low = fid.lower()
+            if "front" in low or "main" in low or "center" in low:
+                front.append((fid, img))
+            else:
+                other.append((fid, img))
+        return front + other
 
     def _run_signboard_ocr(self, frames: list[CameraFrame]) -> None:
-        img = self._select_front_frame(frames)
-        if img is None or img.size == 0:
+        ordered = self._ordered_camera_frames(frames)
+        if not ordered:
             return
 
-        # Try full upper/center ROI first (signboards sit in front view), then full frame
-        candidate_rois: tuple[tuple[float, float, float, float] | None, ...] = (
-            (0.08, 0.05, 0.92, 0.78),
-            None,
-        )
         best_parsed: ParsedInstruction | None = None
-        for roi in candidate_rois:
-            try:
-                res = self.ocr.recognize(img, input_format="bgr", roi=roi)
-            except Exception as exc:  # pragma: no cover - defensive guard around runtime OCR
-                logger.warning("VLA OCR error: %s", exc)
-                continue
-            if not res.text:
-                continue
-            parsed = parse_navigation_instruction(res.text, default_speed_limit_kmh=30.0)
-            if is_valid_navigation_instruction(parsed):
-                best_parsed = parsed
+        # Check front camera(s) first (rectified board crops -> upper/center ROI -> full), then side cameras if needed
+        for cam_idx, (cam_id, img) in enumerate(ordered[:3]):
+            board_crops = detect_signboard_crops(img, max_crops=2) if cam_idx == 0 else []
+            candidates: list[tuple[np.ndarray, tuple[float, float, float, float] | None]] = [
+                (crop, None) for crop in board_crops
+            ]
+            candidates.append((img, (0.06, 0.04, 0.94, 0.80)))
+            candidates.append((img, None))
+
+            for cand_img, roi in candidates:
+                try:
+                    res = self.ocr.recognize(cand_img, input_format="bgr", roi=roi)
+                except Exception as exc:  # pragma: no cover
+                    logger.warning("VLA-T1 OCR error on cam=%s: %s", cam_id, exc)
+                    continue
+                if not res.text:
+                    continue
+                parsed = parse_navigation_instruction(res.text, default_speed_limit_kmh=30.0)
+                if is_valid_navigation_instruction(parsed):
+                    best_parsed = parsed
+                    if self.collector.enabled:
+                        self.collector.save_crop("signboards", f"t1_{cam_id}", cand_img)
+                    break
+            if best_parsed is not None:
                 break
 
         if best_parsed is None:
             return
 
-        # Emit best-so-far VLATextOutput immediately so score is captured even before full consensus
         if self.parsed_instruction is None:
             self.parsed_instruction = best_parsed
             self._last_vla_output = VLAExtensionOutput(text_info=best_parsed.to_vla_text_output())
@@ -608,40 +253,50 @@ class VLATextNavigationController(BaseSceneController):
         regions = list(vla_ext.regions) if vla_ext else []
         parsed = self.parsed_instruction
 
-        # 1. Resolve goal position (or parking slot)
         self.target_slot = None
         goal_xy: tuple[float, float] | None = None
 
+        # Match optional building reference first (useful both for building doorway & "empty slot near Building X")
+        matched_bld = None
+        bld_score = 0.0
+        if parsed is not None and buildings:
+            matched_bld, bld_score = match_building(parsed.location_phrase, buildings, min_similarity=0.22)
+            if matched_bld is None and parsed.target_building_query:
+                matched_bld, bld_score = match_building(parsed.target_building_query, buildings, min_similarity=0.22)
+
         if parsed is not None and parsed.requires_empty_slot:
-            slot = find_nearest_empty_vla_slot(ego_x, ego_y, regions, msg.obstacles)
+            near_pt = (float(matched_bld.pos_x), float(matched_bld.pos_y)) if matched_bld is not None else None
+            slot = find_nearest_empty_vla_slot(
+                ego_x, ego_y, regions, msg.obstacles, near_point=near_pt, ego_yaw=ego_yaw
+            )
             if slot is not None:
                 self.target_slot = slot
                 goal_xy = (slot.center_x, slot.center_y)
-                logger.info("VLA Target empty slot: (%.2f, %.2f)", slot.center_x, slot.center_y)
-
-        if goal_xy is None and parsed is not None and buildings:
-            matched_bld, score = match_building(parsed.location_phrase, buildings, min_similarity=0.22)
-            if matched_bld is None and parsed.target_building_query:
-                matched_bld, score = match_building(parsed.target_building_query, buildings, min_similarity=0.22)
-            if matched_bld is not None:
-                goal_xy = compute_building_entrance_goal(
-                    matched_bld,
-                    ego_x,
-                    ego_y,
-                    all_buildings=buildings,
-                    regions=regions,
-                    obstacles=msg.obstacles,
-                )
                 logger.info(
-                    "VLA Matched building '%s' (id=%s, sim=%.2f) -> entrance goal (%.2f, %.2f)",
-                    matched_bld.name,
-                    matched_bld.id,
-                    score,
-                    goal_xy[0],
-                    goal_xy[1],
+                    "VLA-T1 Target empty slot: (%.2f, %.2f) type=%s",
+                    slot.center_x,
+                    slot.center_y,
+                    slot.parking_type.name,
                 )
 
-        # Fallback: use recommended trajectory or scene_status.end_point if provided
+        if goal_xy is None and matched_bld is not None:
+            goal_xy = compute_building_entrance_goal(
+                matched_bld,
+                ego_x,
+                ego_y,
+                all_buildings=buildings,
+                regions=regions,
+                obstacles=msg.obstacles,
+            )
+            logger.info(
+                "VLA-T1 Matched building '%s' (id=%s, sim=%.2f) -> doorway goal (%.2f, %.2f)",
+                matched_bld.name,
+                matched_bld.id,
+                bld_score,
+                goal_xy[0],
+                goal_xy[1],
+            )
+
         if goal_xy is None:
             if msg.scene_status and msg.scene_status.end_point is not None:
                 ep = msg.scene_status.end_point
@@ -651,16 +306,18 @@ class VLATextNavigationController(BaseSceneController):
                 last = self.nav_path.points[-1]
                 goal_xy = (float(last[0]), float(last[1]))
             elif regions:
-                slot = find_nearest_empty_vla_slot(ego_x, ego_y, regions, msg.obstacles)
+                slot = find_nearest_empty_vla_slot(ego_x, ego_y, regions, msg.obstacles, ego_yaw=ego_yaw)
                 if slot is not None:
                     self.target_slot = slot
                     goal_xy = (slot.center_x, slot.center_y)
 
         if goal_xy is None:
-            # Stay parked safely if no destination could be resolved
-            logger.warning("VLA Could not resolve target building or parking slot; holding.")
+            logger.warning("VLA-T1 Could not resolve target building or parking slot; holding.")
             self.state = VLANavState.HOLD_DONE
             return
+
+        ego_w = float(msg.main_vehicle.width) if msg.main_vehicle and msg.main_vehicle.width > 0.5 else 2.18
+        ego_rad = 0.5 * ego_w + 0.45
 
         self.goal_xy = goal_xy
         if msg.trajectory and len(msg.trajectory) >= 2 and self.target_slot is None:
@@ -669,19 +326,50 @@ class VLATextNavigationController(BaseSceneController):
             if end_d <= 8.0:
                 self.nav_path = cand
             else:
-                self.nav_path = plan_vla_grid_path((ego_x, ego_y), goal_xy, buildings, regions, msg.obstacles)
+                self.nav_path = plan_vla_grid_path(
+                    (ego_x, ego_y), goal_xy, buildings, regions, msg.obstacles, ego_radius=ego_rad, ego_yaw=ego_yaw
+                )
         else:
-            self.nav_path = plan_vla_grid_path((ego_x, ego_y), goal_xy, buildings, regions, msg.obstacles)
+            self.nav_path = plan_vla_grid_path(
+                (ego_x, ego_y), goal_xy, buildings, regions, msg.obstacles, ego_radius=ego_rad, ego_yaw=ego_yaw
+            )
 
         self.lat_ctrl.reset(keep_calibration=True)
         self.state = VLANavState.NAVIGATE
 
     def _effective_speed_limit_mps(self) -> float:
-        # VLA general rule strictly caps speed at 30 km/h (8.33 m/s); also respect parsed instruction limit
         kmh = 30.0
         if self.parsed_instruction is not None:
             kmh = min(kmh, max(10.0, self.parsed_instruction.speed_limit_kmh))
         return kmh / 3.6
+
+    @staticmethod
+    def _has_close_forward_obstacle(
+        ego_x: float,
+        ego_y: float,
+        ego_yaw: float,
+        ego_len: float,
+        ego_w: float,
+        obstacles: list,
+        look_ahead: float = 1.0,
+        clearance: float = 0.50,
+    ) -> bool:
+        ego_pred_obb = OBB2D(
+            cx=ego_x + look_ahead * math.cos(ego_yaw),
+            cy=ego_y + look_ahead * math.sin(ego_yaw),
+            yaw=ego_yaw,
+            length=ego_len,
+            width=ego_w,
+        )
+        for obs in obstacles:
+            if obs.type in NON_BLOCKING_OBS_TYPES:
+                continue
+            if math.hypot(float(obs.pos_x) - ego_x, float(obs.pos_y) - ego_y) > 10.0:
+                continue
+            obs_obb = obstacle_to_obb(obs, min_size=0.6)
+            if obb_distance(ego_pred_obb, obs_obb) < clearance:
+                return True
+        return False
 
     def step(
         self,
@@ -695,7 +383,14 @@ class VLATextNavigationController(BaseSceneController):
         ego_x, ego_y, ego_z = float(pose.pos_x), float(pose.pos_y), float(pose.pos_z)
         ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
         speed = float(msg.main_vehicle.speed)
+        actual_gear = msg.main_vehicle.gear if msg.main_vehicle else None
         ego_len = float(msg.main_vehicle.length) if msg.main_vehicle.length > 0.5 else self.config.vehicle.length
+        ego_w = float(msg.main_vehicle.width) if msg.main_vehicle.width > 0.5 else 2.18
+
+        if not self._logged_sensors:
+            self._logged_sensors = True
+            cams = [c.id for c in (msg.sensor.ego_rgb_cams or [])] if msg.sensor else []
+            logger.info("VLA-T1 Ego=(%.2fx%.2f) Cams=%s Frames=%d", ego_len, ego_w, cams, len(frames))
 
         # Phase 1: Scan signboard OCR
         if self.state == VLANavState.SCAN_SIGNBOARD:
@@ -703,17 +398,26 @@ class VLATextNavigationController(BaseSceneController):
             if self._frame_count % self._ocr_interval == 1 or self._ocr_interval == 1:
                 self._run_signboard_ocr(frames)
 
-            # If we have a valid single-frame parse and waited > 1.8 s without a second vote, proceed immediately
-            if self.state == VLANavState.SCAN_SIGNBOARD and self.parsed_instruction is not None and self._scan_elapsed >= 1.8:
+            if self.state == VLANavState.SCAN_SIGNBOARD and self.parsed_instruction is not None and self._scan_elapsed >= 1.6:
                 self.state = VLANavState.PLAN_ROUTE
 
             if self.state == VLANavState.SCAN_SIGNBOARD:
-                # Hold briefly (<= 1.2 s) for crisp OCR; afterwards creep gently forward to bring signboard into view
-                if self._scan_elapsed < 1.2:
-                    lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True)
+                blocked_front = self._has_close_forward_obstacle(
+                    ego_x, ego_y, ego_yaw, ego_len, ego_w, msg.obstacles, look_ahead=1.4, clearance=0.8
+                )
+                if self._scan_elapsed < 1.0 or blocked_front:
+                    lon_out = self.lon_ctrl.compute(
+                        ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear
+                    )
                     vc = VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
                 else:
-                    lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, speed_limit_mps=2.2)
+                    lon_out = self.lon_ctrl.compute(
+                        ego_speed=speed,
+                        dt=dt_eff,
+                        speed_limit_mps=2.0,
+                        steering_cmd=0.0,
+                        actual_gear=actual_gear,
+                    )
                     vc = VehicleControl(throttle=lon_out.throttle, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
                 return vc, self._last_vla_output
 
@@ -725,19 +429,42 @@ class VLATextNavigationController(BaseSceneController):
         if self.state == VLANavState.NAVIGATE and self.nav_path is not None and self.goal_xy is not None:
             dist_goal = math.hypot(self.goal_xy[0] - ego_x, self.goal_xy[1] - ego_y)
 
-            # Hand off to ParkingController when approaching target empty parking slot
             if self.target_slot is not None and dist_goal <= 14.0:
-                self.parking.start(ego_x, ego_y, ego_yaw, self.target_slot, ego_z=ego_z)
+                roads = self.static_data.roads if self.static_data else None
+                self.parking.start(
+                    ego_x,
+                    ego_y,
+                    ego_yaw,
+                    self.target_slot,
+                    ego_z=ego_z,
+                    roads=roads,
+                    obstacles=msg.obstacles,
+                    approach_lon=self.lon_ctrl,
+                )
                 self.state = VLANavState.PARKING
-                logger.info("VLA Engaged ParkingController for slot (%.2f, %.2f)", self.target_slot.center_x, self.target_slot.center_y)
-                vc = self.parking.step(ego_x, ego_y, ego_yaw, speed, dt=dt_eff, obstacles=msg.obstacles)
+                logger.info(
+                    "VLA-T1 Engaged ParkingController for slot (%.2f, %.2f)",
+                    self.target_slot.center_x,
+                    self.target_slot.center_y,
+                )
+                vc = self.parking.step(
+                    ego_x,
+                    ego_y,
+                    ego_yaw,
+                    speed,
+                    dt=dt_eff,
+                    obstacles=msg.obstacles,
+                    actual_gear=actual_gear,
+                    ego_length=ego_len,
+                    ego_width=ego_w,
+                )
                 return vc, self._last_vla_output
 
-            # Arrived inside the 8m x 8m building entrance target region
-            if self.target_slot is None and dist_goal <= 1.2 and abs(speed) <= 0.18:
+            # Arrived inside the 8m x 8m building doorway zone
+            if self.target_slot is None and dist_goal <= 1.3 and abs(speed) <= 0.18:
                 self.state = VLANavState.HOLD_DONE
-                logger.info("VLA Arrived at destination (dist=%.2f m) -> HOLD_DONE", dist_goal)
-                lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True)
+                logger.info("VLA-T1 Arrived at doorway goal (dist=%.2f m) -> HOLD_DONE", dist_goal)
+                lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear)
                 return (
                     VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear),
                     self._last_vla_output,
@@ -764,39 +491,25 @@ class VLATextNavigationController(BaseSceneController):
                 vru_stop = max(0.0, vrus[0].rel_s - 0.5 * ego_len - 2.8)
                 stop_dist = min(stop_dist, vru_stop) if stop_dist is not None else vru_stop
 
-            # Check if blocked by a stationary obstacle -> replan around it
-            if lead is not None and lead.lead_speed < 0.3 and lead.gap < 6.5 and abs(speed) < 0.35:
+            hard_obb_block = self._has_close_forward_obstacle(
+                ego_x, ego_y, ego_yaw, ego_len, ego_w, msg.obstacles, look_ahead=0.85, clearance=0.45
+            )
+            if hard_obb_block:
+                stop_dist = 0.0
+
+            # Unified blocked replanning guard (covers both lead-vehicle block and forward OBB block!)
+            stalled_by_obstacle = (
+                (lead is not None and lead.lead_speed < 0.3 and lead.gap < 6.5 and abs(speed) < 0.35)
+                or (hard_obb_block and abs(speed) < 0.35)
+            )
+            if stalled_by_obstacle and dist_goal > 2.5:
                 self._blocked_timer += dt_eff
                 if self._blocked_timer >= 1.5:
                     self._blocked_timer = 0.0
-                    logger.info("VLA Blocked by static obstacle (gap=%.1f m) -> replanning path", lead.gap)
+                    logger.info("VLA-T1 Blocked by obstacle -> replanning path")
                     self._plan_route_for_instruction(ego_x, ego_y, ego_yaw, msg)
             else:
                 self._blocked_timer = 0.0
-
-            # Hard forward OBB clearance check against nearby collidable obstacles
-            ego_pred_obb = OBB2D(
-                cx=ego_x + 0.8 * math.cos(ego_yaw),
-                cy=ego_y + 0.8 * math.sin(ego_yaw),
-                yaw=ego_yaw,
-                length=ego_len,
-                width=self.config.vehicle.width,
-            )
-            for obs in msg.obstacles:
-                if obs.type in _NON_BLOCKING_OBS_TYPES:
-                    continue
-                if math.hypot(obs.pos_x - ego_x, obs.pos_y - ego_y) > 10.0:
-                    continue
-                obs_obb = OBB2D(
-                    cx=float(obs.pos_x),
-                    cy=float(obs.pos_y),
-                    yaw=metacar_ori_z_to_yaw(float(obs.ori_z)),
-                    length=max(float(obs.length), 0.6),
-                    width=max(float(obs.width), 0.6),
-                )
-                if obb_distance(ego_pred_obb, obs_obb) < 0.45:
-                    stop_dist = 0.0
-                    break
 
             max_curv = self.nav_path.max_abs_curvature_ahead(ego_s, min(ego_s + 18.0, self.nav_path.total_length))
             _, _, _, _, _, slope_rad = self.nav_path.sample_at_s(ego_s)
@@ -810,6 +523,8 @@ class VLATextNavigationController(BaseSceneController):
                 lead_speed=lead.lead_speed if lead is not None else None,
                 stop_distance=stop_dist,
                 slope_rad=slope_rad,
+                steering_cmd=lat_out.steering,
+                actual_gear=actual_gear,
             )
             vc = VehicleControl(
                 throttle=lon_out.throttle,
@@ -821,13 +536,23 @@ class VLATextNavigationController(BaseSceneController):
 
         # Phase 4: Bay parking into empty slot
         if self.state == VLANavState.PARKING:
-            vc = self.parking.step(ego_x, ego_y, ego_yaw, speed, dt=dt_eff, obstacles=msg.obstacles)
+            vc = self.parking.step(
+                ego_x,
+                ego_y,
+                ego_yaw,
+                speed,
+                dt=dt_eff,
+                obstacles=msg.obstacles,
+                actual_gear=actual_gear,
+                ego_length=ego_len,
+                ego_width=ego_w,
+            )
             if self.parking.phase == ParkingPhase.DONE:
                 self.state = VLANavState.HOLD_DONE
             return vc, self._last_vla_output
 
         # Phase 5: Standstill hold at destination
-        lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True)
+        lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear)
         return (
             VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear),
             self._last_vla_output,
@@ -835,17 +560,18 @@ class VLATextNavigationController(BaseSceneController):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run VLA Text Navigation & Normative Parking controller.")
-    parser.add_argument(
-        "--instruction",
-        type=str,
-        default=None,
-        help="Optional instruction text override (for offline/debug testing without signboard OCR).",
-    )
+    parser = argparse.ArgumentParser(description="Run VLA Task 1: Text Navigation & Normative Parking.")
+    parser.add_argument("--instruction", type=str, default=None, help="Optional instruction text override.")
+    parser.add_argument("--collect-crops", type=Path, default=None, help="Optional dir to save real camera crops.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    SingleVehicleRunner(VLATextNavigationController(instruction_override=args.instruction)).run()
+    SingleVehicleRunner(
+        VLATextNavigationController(
+            instruction_override=args.instruction,
+            collect_crops_dir=args.collect_crops,
+        )
+    ).run()
 
 
 if __name__ == "__main__":

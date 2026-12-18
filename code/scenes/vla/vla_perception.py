@@ -427,9 +427,56 @@ class ParsedInstruction:
         )
 
 
+_CHINESE_DIGITS: dict[str, int] = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _chinese_number_to_float(token: str) -> float | None:
+    """Convert Arabic or simple Chinese numerals (e.g., '两', '一百', '九十', '半') to float."""
+    s = token.strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if s == "半":
+        return 0.5
+    total = 0
+    curr = 0
+    matched_any = False
+    for ch in s:
+        if ch in _CHINESE_DIGITS:
+            curr = _CHINESE_DIGITS[ch]
+            matched_any = True
+        elif ch == "十":
+            total += (curr if curr > 0 else 1) * 10
+            curr = 0
+            matched_any = True
+        elif ch == "百":
+            total += (curr if curr > 0 else 1) * 100
+            curr = 0
+            matched_any = True
+        else:
+            return None
+    return float(total + curr) if matched_any else None
+
+
 _TIME_PHRASE_RE = re.compile(
     r"(?P<phrase>(?:请在|请于|需要在|需在|要求在|限定在|限时|限定|在|于)?\s*"
-    r"(?P<val>\d+(?:\.\d+)?)\s*"
+    r"(?P<val>\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百半]+)\s*"
     r"(?P<unit>秒钟|秒|分钟|分|min|s|S)\s*"
     r"(?:以内|之内|内)?)"
 )
@@ -476,8 +523,10 @@ _IMPLICIT_CONSTRAINT_RE = re.compile(
 )
 
 
-def _parse_time_seconds(val_str: str, unit_str: str) -> float:
-    val = float(val_str)
+def _parse_time_seconds(val_str: str, unit_str: str) -> float | None:
+    val = _chinese_number_to_float(val_str)
+    if val is None:
+        return None
     unit_lower = unit_str.lower()
     if unit_lower in ("分", "分钟", "min"):
         return val * 60.0
@@ -893,7 +942,93 @@ def check_parking_violations(
 # ---------------------------------------------------------------------------
 
 
-_STICKER_ID_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}[-_ ]?\d{1,4}|\d{1,4}[-_ ]?[A-Za-z]{1,3})(?![A-Za-z0-9])")
+_STICKER_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"sticker[_-]?\d{1,4}"
+    r"|[A-Za-z]{1,3}[-_ ]?\d{1,4}"
+    r"|\d{1,4}[-_ ]?[A-Za-z]{1,3}"
+    r")(?!\s*(?:km|m/s|mph|min|sec|秒|分|栋|座|单元|号楼))(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def detect_signboard_crops(
+    image_bgr: np.ndarray,
+    max_crops: int = 3,
+) -> list[np.ndarray]:
+    """Locate prominent rectangular signboards/panels and return perspective-rectified crops."""
+    if image_bgr is None or image_bgr.size == 0:
+        return []
+    h, w = image_bgr.shape[:2]
+    if h < 48 or w < 48:
+        return []
+
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 45, 140)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    img_area = float(h * w)
+    candidates: list[tuple[float, np.ndarray]] = []
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < 0.015 * img_area or area > 0.88 * img_area:
+            continue
+        peri = cv2.arcLength(cnt, True)
+        approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            pts = approx.reshape(4, 2).astype(np.float32)
+            # Order corners: TL, TR, BR, BL
+            s = pts.sum(axis=1)
+            diff = np.diff(pts, axis=1).ravel()
+            ordered = np.array(
+                [
+                    pts[int(np.argmin(s))],
+                    pts[int(np.argmin(diff))],
+                    pts[int(np.argmax(s))],
+                    pts[int(np.argmax(diff))],
+                ],
+                dtype=np.float32,
+            )
+            w_top = float(np.linalg.norm(ordered[1] - ordered[0]))
+            w_bot = float(np.linalg.norm(ordered[2] - ordered[3]))
+            h_left = float(np.linalg.norm(ordered[3] - ordered[0]))
+            h_right = float(np.linalg.norm(ordered[2] - ordered[1]))
+            dst_w = int(max(w_top, w_bot))
+            dst_h = int(max(h_left, h_right))
+            if dst_w < 60 or dst_h < 24:
+                continue
+            ar = float(dst_w) / float(max(1, dst_h))
+            if not (0.55 <= ar <= 8.0):
+                continue
+            dst = np.array(
+                [[0, 0], [dst_w - 1, 0], [dst_w - 1, dst_h - 1], [0, dst_h - 1]],
+                dtype=np.float32,
+            )
+            mat = cv2.getPerspectiveTransform(ordered, dst)
+            warped = cv2.warpPerspective(image_bgr, mat, (dst_w, dst_h))
+            candidates.append((area, warped))
+
+    candidates.sort(key=lambda kv: kv[0], reverse=True)
+    return [c[1] for c in candidates[:max_crops]]
+
+
+def normalize_sticker_code(raw: str, preserve_hyphen: bool = True) -> str:
+    """Normalize a raw sticker OCR string while preserving canonical separator formats (e.g. C-02, A102)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if cleaned.lower().startswith("sticker"):
+        m = re.match(r"sticker[_ -]?(\d{1,4})", cleaned, re.IGNORECASE)
+        if m:
+            return f"sticker_{m.group(1)}"
+    cleaned = re.sub(r"\s+", "", cleaned)
+    if preserve_hyphen and "-" in cleaned:
+        parts = [p for p in cleaned.split("-") if p]
+        return "-".join(parts).upper()
+    return re.sub(r"[-_ ]+", "", cleaned).upper()
 
 
 def extract_sticker_ids(
@@ -901,33 +1036,74 @@ def extract_sticker_ids(
     ocr: SignboardOCR | None = None,
     min_score: float = 0.4,
     roi: tuple[float, float, float, float] | None = None,
+    preserve_hyphen: bool = True,
 ) -> list[str]:
     """Detect and return normalized alphanumeric vehicle sticker IDs from a BGR frame."""
     reader = ocr if ocr is not None else SignboardOCR(min_score=min_score, enhance_contrast=False)
-    result = reader.recognize(
-        image_bgr,
-        input_format="bgr",
-        roi=roi,
-        enhance_contrast=False,
-        min_score=min_score,
-        min_height=96,
-        pad_px=16,
-        line_separator=" ",
-    )
+    candidates: list[str] = []
+
+    for enhance in (False, True):
+        result = reader.recognize(
+            image_bgr,
+            input_format="bgr",
+            roi=roi,
+            enhance_contrast=enhance,
+            min_score=min_score,
+            min_height=96,
+            pad_px=16,
+            line_separator=" ",
+        )
+        for det in result.detections:
+            candidates.append(det.text)
+        if result.text:
+            candidates.append(result.text)
+        if candidates and not enhance:
+            # Fast exit when crisp raw pass already finds a sticker token
+            if any(_STICKER_ID_RE.search(c) for c in candidates):
+                break
 
     found: list[str] = []
     seen: set[str] = set()
-    candidates = [det.text for det in result.detections]
-    if result.text:
-        candidates.append(result.text)
-
     for text in candidates:
         for match in _STICKER_ID_RE.finditer(text):
-            code = re.sub(r"[-_ ]+", "", match.group(1)).upper()
+            code = normalize_sticker_code(match.group(1), preserve_hyphen=preserve_hyphen)
             if code and code not in seen:
                 seen.add(code)
                 found.append(code)
     return found
+
+
+class StickerIDTracker:
+    """Per-vehicle multi-frame weighted consensus tracker for sticker IDs."""
+
+    def __init__(self, min_votes: int = 2) -> None:
+        self.min_votes = max(1, int(min_votes))
+        self._votes: dict[str, Counter[str]] = {}
+
+    def reset(self) -> None:
+        self._votes.clear()
+
+    def update(self, vehicle_key: int | str, sticker_ids: Sequence[str], weight: float = 1.0) -> str | None:
+        key = str(vehicle_key)
+        bucket = self._votes.setdefault(key, Counter())
+        w_int = max(1, int(round(weight * 10)))
+        for sid in sticker_ids:
+            norm = normalize_sticker_code(sid, preserve_hyphen=True)
+            if norm:
+                bucket[norm] += w_int
+        return self.get_best(key)
+
+    def get_best(self, vehicle_key: int | str, require_consensus: bool = True) -> str | None:
+        bucket = self._votes.get(str(vehicle_key))
+        if not bucket:
+            return None
+        best_code, score = bucket.most_common(1)[0]
+        if require_consensus and score < self.min_votes * 10:
+            return None
+        return best_code
+
+    def is_confirmed(self, vehicle_key: int | str) -> bool:
+        return self.get_best(vehicle_key, require_consensus=True) is not None
 
 
 @dataclass(frozen=True)
@@ -945,6 +1121,10 @@ _COLOR_CN_MAP: dict[str, str] = {
     "red": "红色",
     "green": "绿色",
     "yellow": "黄色",
+    "orange": "橙色",
+    "purple": "紫色",
+    "white": "白色",
+    "black": "黑色",
     "unknown": "未知",
 }
 
@@ -952,6 +1132,7 @@ _COLOR_CN_MAP: dict[str, str] = {
 def classify_color_badge(
     image_bgr: np.ndarray,
     min_ratio: float = 0.02,
+    include_extended: bool = False,
 ) -> ColorBadgeResult:
     """Classify the dominant color badge in a BGR image using OpenCV HSV masks."""
     if image_bgr is None or image_bgr.size == 0:
@@ -968,12 +1149,17 @@ def classify_color_badge(
     green_mask = cv2.inRange(hsv, np.array([37, 60, 50]), np.array([86, 255, 255]))
     blue_mask = cv2.inRange(hsv, np.array([95, 70, 50]), np.array([135, 255, 255]))
 
-    ratios = {
+    ratios: dict[str, float] = {
         "red": float(np.count_nonzero(red_mask)) / total_pixels,
         "yellow": float(np.count_nonzero(yellow_mask)) / total_pixels,
         "green": float(np.count_nonzero(green_mask)) / total_pixels,
         "blue": float(np.count_nonzero(blue_mask)) / total_pixels,
     }
+    if include_extended:
+        orange_mask = cv2.inRange(hsv, np.array([11, 90, 80]), np.array([17, 255, 255]))
+        purple_mask = cv2.inRange(hsv, np.array([136, 65, 50]), np.array([168, 255, 255]))
+        ratios["orange"] = float(np.count_nonzero(orange_mask)) / total_pixels
+        ratios["purple"] = float(np.count_nonzero(purple_mask)) / total_pixels
 
     best_color, best_ratio = max(ratios.items(), key=lambda kv: kv[1])
     if best_ratio < min_ratio:
@@ -1002,10 +1188,13 @@ class FunctionZoneRule:
     feature_type: str  # "color" | "vehicle_type"
     target_value: str  # normalized label e.g. "blue", "tricycle"
     raw_text: str
+    rule_code: str = "R01"
 
 
 _ALLOW_ONLY_RE = re.compile(r"(?:仅允许|只允许|仅限|只限|只能|仅能|仅可供|仅可)")
 _FORBID_RE = re.compile(r"(?:不得|禁止|严禁|不允许|不可|不能|禁停|勿停|谢绝)")
+_RULE_CODE_RE = re.compile(r"(?:^|[\s\[【(（])(R[-_]?\d{1,3}|RULE[-_]?\d{1,3})(?=[\s\]】)）:：.\-]|$)", re.IGNORECASE)
+_RULE_NUM_PREFIX_RE = re.compile(r"^\s*(?:规则\s*|第\s*)?(\d{1,2})\s*[.、:：)）]\s*")
 
 _RULE_COLOR_MAP: tuple[tuple[str, str], ...] = (
     ("蓝色", "blue"),
@@ -1029,6 +1218,9 @@ _RULE_VEHICLE_TYPE_MAP: tuple[tuple[str, str], ...] = (
     ("私家车", "car"),
     ("轿车", "car"),
     ("小车", "car"),
+    ("越野车", "suv"),
+    ("SUV", "suv"),
+    ("suv", "suv"),
     ("卡车", "truck"),
     ("货车", "truck"),
     ("大货车", "truck"),
@@ -1043,17 +1235,46 @@ _RULE_VEHICLE_TYPE_MAP: tuple[tuple[str, str], ...] = (
     ("特种车", "special_vehicle"),
 )
 
+_VEHICLE_TYPE_ALIASES: dict[str, frozenset[str]] = {
+    "car": frozenset({"car", "sedan", "suv"}),
+    "sedan": frozenset({"sedan", "car"}),
+    "suv": frozenset({"suv", "car"}),
+    "tricycle": frozenset({"tricycle", "three_wheeler"}),
+    "truck": frozenset({"truck", "van"}),
+    "bus": frozenset({"bus"}),
+    "motorcycle": frozenset({"motorcycle", "rider"}),
+    "bicycle": frozenset({"bicycle", "bicycle_static", "ebike"}),
+    "special_vehicle": frozenset({"special_vehicle"}),
+}
 
-def parse_function_zone_rule(rule_text: str) -> FunctionZoneRule:
+
+def _extract_rule_code(text: str, default_index: int = 1) -> str:
+    m = _RULE_CODE_RE.search(text)
+    if m:
+        raw = m.group(1).upper().replace("_", "").replace("-", "")
+        if raw.startswith("RULE"):
+            raw = "R" + raw[4:]
+        num_part = raw[1:]
+        if num_part.isdigit():
+            return f"R{int(num_part):02d}"
+        return raw
+    m2 = _RULE_NUM_PREFIX_RE.match(text)
+    if m2:
+        return f"R{int(m2.group(1)):02d}"
+    return f"R{default_index:02d}"
+
+
+def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> FunctionZoneRule:
     """Parse Chinese function-zone rule text into a structured FunctionZoneRule.
 
     Examples:
         - "本区域仅允许贴蓝色标识的车辆停放。"
-          -> FunctionZoneRule(mode="allow_only", feature_type="color", target_value="blue", ...)
-        - "三轮车不得停入本区域。"
-          -> FunctionZoneRule(mode="forbid", feature_type="vehicle_type", target_value="tricycle", ...)
+          -> FunctionZoneRule(mode="allow_only", feature_type="color", target_value="blue", rule_code="R01")
+        - "R02: 三轮车不得停入本区域。"
+          -> FunctionZoneRule(mode="forbid", feature_type="vehicle_type", target_value="tricycle", rule_code="R02")
     """
     cleaned = rule_text.strip()
+    rule_code = _extract_rule_code(cleaned, default_index=default_index)
 
     if _FORBID_RE.search(cleaned):
         mode = "forbid"
@@ -1070,6 +1291,7 @@ def parse_function_zone_rule(rule_text: str) -> FunctionZoneRule:
                 feature_type="color",
                 target_value=normalized,
                 raw_text=cleaned,
+                rule_code=rule_code,
             )
 
     for keyword, normalized in _RULE_VEHICLE_TYPE_MAP:
@@ -1079,6 +1301,7 @@ def parse_function_zone_rule(rule_text: str) -> FunctionZoneRule:
                 feature_type="vehicle_type",
                 target_value=normalized,
                 raw_text=cleaned,
+                rule_code=rule_code,
             )
 
     return FunctionZoneRule(
@@ -1086,7 +1309,111 @@ def parse_function_zone_rule(rule_text: str) -> FunctionZoneRule:
         feature_type="unknown",
         target_value="unknown",
         raw_text=cleaned,
+        rule_code=rule_code,
     )
+
+
+def parse_function_zone_rules(board_text: str) -> list[FunctionZoneRule]:
+    """Split a multi-rule function-zone signboard into all recognized FunctionZoneRule entries."""
+    raw = board_text.strip()
+    if not raw:
+        return []
+    # Split on newlines, semicolons, periods, or explicit rule code markers
+    segments = [
+        seg.strip()
+        for seg in re.split(r"[\n;；。]+|(?=(?:R\d{1,2}|规则\s*\d)\s*[:：.\-])", raw)
+        if seg and seg.strip()
+    ]
+    rules: list[FunctionZoneRule] = []
+    seen_codes: set[str] = set()
+    idx = 1
+    for seg in segments:
+        parsed = parse_function_zone_rule(seg, default_index=idx)
+        if parsed.feature_type == "unknown":
+            continue
+        code = parsed.rule_code
+        if code in seen_codes:
+            code = f"R{idx:02d}"
+            parsed = FunctionZoneRule(
+                mode=parsed.mode,
+                feature_type=parsed.feature_type,
+                target_value=parsed.target_value,
+                raw_text=parsed.raw_text,
+                rule_code=code,
+            )
+        seen_codes.add(parsed.rule_code)
+        rules.append(parsed)
+        idx += 1
+
+    if not rules:
+        single = parse_function_zone_rule(raw, default_index=1)
+        if single.feature_type != "unknown":
+            rules.append(single)
+    return rules
+
+
+def fuse_vehicle_type(
+    visual_pred: str | None,
+    visual_conf: float = 0.0,
+    obstacle_type: Any = None,
+    length_m: float = 0.0,
+    width_m: float = 0.0,
+    height_m: float = 0.0,
+) -> tuple[str, float]:
+    """Fuse visual vehicle-type MLP prediction with MetaCar ObstacleType and 3D dimensions."""
+    scores: dict[str, float] = {
+        "tricycle": 0.0,
+        "sedan": 0.0,
+        "suv": 0.0,
+        "truck": 0.0,
+        "bus": 0.0,
+        "motorcycle": 0.0,
+        "bicycle": 0.0,
+        "special_vehicle": 0.0,
+    }
+    if visual_pred and visual_pred in scores:
+        scores[visual_pred] += max(0.0, min(1.0, float(visual_conf))) * 1.15
+
+    # Incorporate MetaCar ObstacleType prior (high precision for non-CAR classes)
+    ot_name = getattr(obstacle_type, "name", str(obstacle_type or "")).upper()
+    if ot_name == "TRUCK":
+        scores["truck"] += 1.4
+    elif ot_name == "BUS":
+        scores["bus"] += 1.5
+    elif ot_name == "SPECIAL_VEHICLE":
+        scores["special_vehicle"] += 1.4
+    elif ot_name == "MOTORCYCLE":
+        scores["motorcycle"] += 1.2
+        scores["tricycle"] += 0.35
+    elif ot_name in ("BICYCLE", "BICYCLE_STATIC"):
+        scores["bicycle"] += 1.2
+        scores["tricycle"] += 0.45
+    elif ot_name == "CAR":
+        scores["sedan"] += 0.35
+        scores["suv"] += 0.30
+
+    # Incorporate physical 3D dimensions (L, W, H) — highly discriminative for tricycle / truck / bus
+    if length_m > 0.4 and width_m > 0.3:
+        if length_m <= 3.3 and width_m <= 1.55:
+            scores["tricycle"] += 1.15
+        elif length_m >= 8.2:
+            if height_m >= 2.7:
+                scores["bus"] += 0.9
+                scores["truck"] += 0.7
+            else:
+                scores["truck"] += 0.85
+        elif length_m >= 5.6 and width_m >= 2.15:
+            scores["truck"] += 0.85
+        elif 3.6 <= length_m <= 5.4:
+            if height_m >= 1.65:
+                scores["suv"] += 0.45
+            else:
+                scores["sedan"] += 0.45
+
+    best_type, best_score = max(scores.items(), key=lambda kv: kv[1])
+    total = sum(scores.values())
+    conf = (best_score / total) if total > 1e-6 else 0.0
+    return best_type, float(min(1.0, conf))
 
 
 def is_function_zone_violation(
@@ -1097,15 +1424,18 @@ def is_function_zone_violation(
     """Evaluate whether a vehicle violates a parsed FunctionZoneRule."""
     if rule.feature_type == "color":
         actual = (vehicle_color or "unknown").lower()
+        matches = actual == rule.target_value
     elif rule.feature_type == "vehicle_type":
         actual = (vehicle_type or "unknown").lower()
+        aliases = _VEHICLE_TYPE_ALIASES.get(rule.target_value, frozenset({rule.target_value}))
+        matches = actual in aliases
     else:
         return False
 
     if rule.mode == "allow_only":
-        return actual != rule.target_value
+        return not matches
     if rule.mode == "forbid":
-        return actual == rule.target_value
+        return matches
     return False
 
 
@@ -1161,35 +1491,42 @@ def extract_color_badge_features(image_bgr: np.ndarray) -> np.ndarray:
     s_flat = s_chan.ravel()
     v_flat = v_chan.ravel()
 
+    # Fast integer bin indices for bincount (5-8x faster than np.histogram on 48x48 crops)
+    h_bin = np.minimum((h_flat.astype(np.int32) * 18) // 180, 17)
+    s_bin = (s_flat >> 5).astype(np.int32)
+    v_bin = (v_flat >> 5).astype(np.int32)
+
     # 1. Global HSV histograms (18 + 8 + 8 = 34)
-    h_glob, _ = np.histogram(h_flat, bins=18, range=(0, 180))
-    s_glob, _ = np.histogram(s_flat, bins=8, range=(0, 256))
-    v_glob, _ = np.histogram(v_flat, bins=8, range=(0, 256))
-    n_pix = float(h_flat.size)
+    inv_n = 1.0 / float(h_flat.size)
     feat_glob_hsv = np.concatenate(
-        (h_glob.astype(np.float32) / n_pix, s_glob.astype(np.float32) / n_pix, v_glob.astype(np.float32) / n_pix)
+        (
+            np.bincount(h_bin, minlength=18).astype(np.float32) * inv_n,
+            np.bincount(s_bin, minlength=8).astype(np.float32) * inv_n,
+            np.bincount(v_bin, minlength=8).astype(np.float32) * inv_n,
+        )
     )
 
     # 2. Center-weighted HSV histograms (18 + 8 + 8 = 34)
     w_sum = float(w_flat.sum()) + 1e-6
-    h_cw, _ = np.histogram(h_flat, bins=18, range=(0, 180), weights=w_flat)
-    s_cw, _ = np.histogram(s_flat, bins=8, range=(0, 256), weights=w_flat)
-    v_cw, _ = np.histogram(v_flat, bins=8, range=(0, 256), weights=w_flat)
+    inv_w = 1.0 / w_sum
     feat_cw_hsv = np.concatenate(
-        (h_cw.astype(np.float32) / w_sum, s_cw.astype(np.float32) / w_sum, v_cw.astype(np.float32) / w_sum)
+        (
+            np.bincount(h_bin, weights=w_flat, minlength=18).astype(np.float32) * inv_w,
+            np.bincount(s_bin, weights=w_flat, minlength=8).astype(np.float32) * inv_w,
+            np.bincount(v_bin, weights=w_flat, minlength=8).astype(np.float32) * inv_w,
+        )
     )
 
     # 3. High-saturation center-weighted Hue histogram + vivid ratios (18 + 2 = 20)
     vivid_mask = (s_flat >= 50) & (v_flat >= 35)
-    vivid_w = w_flat * vivid_mask.astype(np.float32)
+    vivid_w = np.where(vivid_mask, w_flat, 0.0)
     vivid_w_sum = float(vivid_w.sum())
     if vivid_w_sum > 1e-4:
-        h_vivid, _ = np.histogram(h_flat, bins=18, range=(0, 180), weights=vivid_w)
-        h_vivid = h_vivid.astype(np.float32) / vivid_w_sum
+        h_vivid = np.bincount(h_bin, weights=vivid_w, minlength=18).astype(np.float32) / vivid_w_sum
     else:
         h_vivid = np.zeros(18, dtype=np.float32)
-    vivid_global_ratio = float(np.mean(vivid_mask))
-    vivid_center_ratio = float(vivid_w_sum / w_sum)
+    vivid_global_ratio = float(vivid_mask.mean())
+    vivid_center_ratio = float(vivid_w_sum * inv_w)
     feat_vivid = np.concatenate((h_vivid, np.array([vivid_global_ratio, vivid_center_ratio], dtype=np.float32)))
 
     # 4. LAB moments: mean, std, q10, q50, q90 on global & center ROI (15 + 15 = 30)
@@ -1198,10 +1535,18 @@ def extract_color_badge_features(image_bgr: np.ndarray) -> np.ndarray:
     lab_all = lab.reshape(-1, 3)
 
     lab_stats: list[float] = []
+    inv255 = 1.0 / 255.0
     for arr in (lab_all, lab_center):
-        means = arr.mean(axis=0) / 255.0
-        stds = arr.std(axis=0) / 255.0
-        q10, q50, q90 = np.percentile(arr, [10, 50, 90], axis=0) / 255.0
+        means = arr.mean(axis=0) * inv255
+        stds = arr.std(axis=0) * inv255
+        n_rows = arr.shape[0]
+        k10 = int(0.10 * (n_rows - 1))
+        k50 = int(0.50 * (n_rows - 1))
+        k90 = int(0.90 * (n_rows - 1))
+        part = np.partition(arr, (k10, k50, k90), axis=0)
+        q10 = part[k10] * inv255
+        q50 = part[k50] * inv255
+        q90 = part[k90] * inv255
         lab_stats.extend(means.tolist())
         lab_stats.extend(stds.tolist())
         lab_stats.extend(q10.tolist())
@@ -1535,6 +1880,38 @@ class LightweightVisionClassifier:
         if white_ratio >= 0.35:
             return "white", min(0.9, white_ratio)
         return "none", 0.7
+
+    def predict_color_badge_for_rule(
+        self,
+        crops_bgr: Sequence[np.ndarray],
+        target_color: str | None = None,
+    ) -> tuple[str, float]:
+        """Predict badge color across multiple sub-crops, supporting extended rule colors."""
+        if not crops_bgr:
+            return "none", 0.0
+        # If the rule explicitly targets orange/purple, check HSV extended detector directly too
+        if target_color in ("orange", "purple"):
+            best_ext_conf = 0.0
+            for crop in crops_bgr:
+                res = classify_color_badge(crop, min_ratio=0.015, include_extended=True)
+                if res.color == target_color and res.confidence > best_ext_conf:
+                    best_ext_conf = res.confidence
+            if best_ext_conf >= 0.45:
+                return target_color, float(best_ext_conf)
+
+        votes: dict[str, float] = {}
+        for crop in crops_bgr:
+            pred, conf = self.predict_color_badge(crop)
+            # Down-weight "none" slightly when another sub-crop clearly sees a vivid color badge
+            w = conf * (0.65 if pred == "none" else 1.0)
+            votes[pred] = votes.get(pred, 0.0) + w
+            hsv_res = classify_color_badge(crop, min_ratio=0.025)
+            if hsv_res.color != "unknown" and hsv_res.confidence >= 0.65:
+                votes[hsv_res.color] = votes.get(hsv_res.color, 0.0) + 0.35 * hsv_res.confidence
+
+        best_c, best_w = max(votes.items(), key=lambda kv: kv[1])
+        total_w = sum(votes.values())
+        return best_c, float(best_w / total_w) if total_w > 1e-6 else 0.0
 
     def predict_vehicle_type(self, image_bgr: np.ndarray) -> tuple[str, float]:
         """Predict vehicle type in ``{tricycle, sedan, suv, truck, bus}`` with confidence."""

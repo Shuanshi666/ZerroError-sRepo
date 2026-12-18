@@ -239,9 +239,10 @@ def generate_color_badge_sample(label: str, rng: np.random.Generator) -> np.ndar
             )
             cv2.fillPoly(img, [pts], bgr_tuple, lineType=cv2.LINE_AA)
 
-        # Optionally imprint alphanumeric sticker ID text inside the badge
-        if rng.random() < 0.40:
-            code = f"{chr(int(rng.integers(65, 72)))}{int(rng.integers(1, 99)):02d}"
+        # Optionally imprint alphanumeric sticker ID text inside the badge (compact or hyphenated like C-02)
+        if rng.random() < 0.45:
+            sep = "-" if rng.random() < 0.5 else ""
+            code = f"{chr(int(rng.integers(65, 72)))}{sep}{int(rng.integers(1, 99)):02d}"
             txt_c = (25, 25, 25) if label in ("white", "yellow") else (245, 245, 245)
             scale = float(rng.uniform(0.45, 0.75))
             cv2.putText(
