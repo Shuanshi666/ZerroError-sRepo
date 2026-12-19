@@ -204,8 +204,22 @@ class SignboardOCR:
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR()
+            try:
+                self._engine = RapidOCR(
+                    use_cls=False,
+                    intra_op_num_threads=4,
+                    inter_op_num_threads=1,
+                )
+            except TypeError:
+                self._engine = RapidOCR()
         return self._engine
+
+    def warm_up(self) -> None:
+        """Eagerly load ONNX OCR sessions (e.g. in on_start() before scene timer begins)."""
+        try:
+            self._get_engine()
+        except Exception:
+            pass
 
     @staticmethod
     def preprocess_frame(
@@ -478,8 +492,62 @@ _TIME_PHRASE_RE = re.compile(
     r"(?P<phrase>(?:请在|请于|需要在|需在|要求在|限定在|限时|限定|在|于)?\s*"
     r"(?P<val>\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百半]+)\s*"
     r"(?P<unit>秒钟|秒|分钟|分|min|s|S)\s*"
-    r"(?:以内|之内|内)?)"
+    r"(?:时间限制内|时间内|的时间内|以内|之内|内)?)"
 )
+
+_OCR_TYPO_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("井且", "并且"),
+    ("井全程", "并全程"),
+    ("小于等干", "小于等于"),
+    ("不得超讨", "不得超过"),
+    ("停军", "停车"),
+    ("停靠军", "停靠"),
+    ("一单兀", "一单元"),
+    ("二单兀", "二单元"),
+    ("三单兀", "三单元"),
+)
+
+
+def normalize_vla_ocr_text(
+    raw_text: str,
+    buildings: Sequence[BuildingInfo] = (),
+) -> str:
+    """Repair common PP-OCRv4 Chinese glyph confusions and fuzzy-match building names in OCR text."""
+    text = raw_text.strip()
+    if not text:
+        return text
+    for bad, good in _OCR_TYPO_REPLACEMENTS:
+        if bad in text:
+            text = text.replace(bad, good)
+
+    if not buildings:
+        return text
+
+    # Fuzzy building-name span correction (e.g. "147培训套地" -> "147培训基地", "锦汇华座B栋" -> "锦汇华庭B栋")
+    best_span: tuple[float, int, int, str] | None = None
+    for bld in buildings:
+        bname = str(getattr(bld, "name", "") or "").strip()
+        if len(bname) < 3 or bname in text:
+            continue
+        b_alnum = re.findall(r"[A-Za-z0-9]+", bname.upper())
+        blen = len(bname)
+        for win_len in (blen, blen - 1, blen + 1):
+            if win_len < 3 or win_len > len(text):
+                continue
+            for start in range(0, len(text) - win_len + 1):
+                sub = text[start : start + win_len]
+                # Require any ASCII building code/number (e.g. "147", "B") to agree
+                if b_alnum and re.findall(r"[A-Za-z0-9]+", sub.upper()) != b_alnum:
+                    continue
+                sim = normalized_levenshtein_similarity(sub, bname)
+                if sim >= 0.68:
+                    if best_span is None or sim > best_span[0]:
+                        best_span = (sim, start, start + win_len, bname)
+
+    if best_span is not None:
+        _, s_idx, e_idx, replacement = best_span
+        text = text[:s_idx] + replacement + text[e_idx:]
+    return text
 
 _LEAD_VERBS = (
     "到达",
@@ -956,31 +1024,70 @@ def detect_signboard_crops(
     image_bgr: np.ndarray,
     max_crops: int = 3,
 ) -> list[np.ndarray]:
-    """Locate prominent rectangular signboards/panels and return perspective-rectified crops."""
+    """Locate prominent rectangular signboards/panels and return perspective-rectified crops.
+
+    Prioritizes MetaCar's high-contrast yellow instruction boards via fast HSV segmentation
+    (with slight padding so edge glyphs are never clipped), then falls back to downscaled Canny
+    quadrilateral detection for white/blue/neutral rule boards.
+    """
     if image_bgr is None or image_bgr.size == 0:
         return []
     h, w = image_bgr.shape[:2]
     if h < 48 or w < 48:
         return []
 
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    img_area = float(h * w)
+    candidates: list[tuple[float, np.ndarray]] = []
+
+    # Work on a downscaled copy when frame is large (>960 px wide) for 4x faster contour detection
+    scale = min(1.0, 960.0 / float(max(w, 1)))
+    work = cv2.resize(image_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 0.99 else image_bgr
+    wh, ww = work.shape[:2]
+    work_area = float(wh * ww)
+
+    # 1. Fast HSV yellow signboard detector (MetaCar VLA Task 1/3 yellow boards with dark borders)
+    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+    yellow_mask = cv2.inRange(hsv, np.array([15, 65, 95]), np.array([39, 255, 255]))
+    k_y = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, k_y, iterations=2)
+    y_contours, _ = cv2.findContours(yellow_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in y_contours:
+        area = float(cv2.contourArea(cnt))
+        if area < 0.008 * work_area or area > 0.85 * work_area:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        ar = float(bw) / float(max(1, bh))
+        if not (0.65 <= ar <= 6.5):
+            continue
+        # Map back to original image coordinates with a 6% padding so edge characters never clip!
+        inv_s = 1.0 / scale
+        pad_x = max(8, int(round(bw * inv_s * 0.06)))
+        pad_y = max(6, int(round(bh * inv_s * 0.06)))
+        x1 = max(0, int(round(bx * inv_s)) - pad_x)
+        y1 = max(0, int(round(by * inv_s)) - pad_y)
+        x2 = min(w, int(round((bx + bw) * inv_s)) + pad_x)
+        y2 = min(h, int(round((by + bh) * inv_s)) + pad_y)
+        if (x2 - x1) >= 60 and (y2 - y1) >= 24:
+            # Give yellow signboard priority boost
+            candidates.append((area * inv_s * inv_s * 2.5, image_bgr[y1:y2, x1:x2].copy()))
+
+    # 2. General Canny quadrilateral detector (handles white/neutral/rotated rule boards)
+    gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blurred, 45, 140)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    img_area = float(h * w)
-    candidates: list[tuple[float, np.ndarray]] = []
+    inv_s = 1.0 / scale
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
-        if area < 0.015 * img_area or area > 0.88 * img_area:
+        if area < 0.015 * work_area or area > 0.88 * work_area:
             continue
         peri = cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
         if len(approx) == 4 and cv2.isContourConvex(approx):
-            pts = approx.reshape(4, 2).astype(np.float32)
-            # Order corners: TL, TR, BR, BL
+            pts = approx.reshape(4, 2).astype(np.float32) * inv_s
             s = pts.sum(axis=1)
             diff = np.diff(pts, axis=1).ravel()
             ordered = np.array(
@@ -992,6 +1099,9 @@ def detect_signboard_crops(
                 ],
                 dtype=np.float32,
             )
+            # Slightly expand quad outward by 4% around centroid so edge characters are never cropped
+            ctr = ordered.mean(axis=0, keepdims=True)
+            ordered = np.clip(ctr + (ordered - ctr) * 1.04, [0.0, 0.0], [w - 1.0, h - 1.0]).astype(np.float32)
             w_top = float(np.linalg.norm(ordered[1] - ordered[0]))
             w_bot = float(np.linalg.norm(ordered[2] - ordered[3]))
             h_left = float(np.linalg.norm(ordered[3] - ordered[0]))
@@ -1009,7 +1119,7 @@ def detect_signboard_crops(
             )
             mat = cv2.getPerspectiveTransform(ordered, dst)
             warped = cv2.warpPerspective(image_bgr, mat, (dst_w, dst_h))
-            candidates.append((area, warped))
+            candidates.append((area * inv_s * inv_s, warped))
 
     candidates.sort(key=lambda kv: kv[0], reverse=True)
     return [c[1] for c in candidates[:max_crops]]
@@ -1634,19 +1744,23 @@ def _compute_fast_hog(gray_48x32: np.ndarray) -> np.ndarray:
     w_high = mag * frac
     w_low = mag * (1.0 - frac)
 
-    # Reshape into (4, 8, 6, 8) -> (4, 6, 64)
+    # Reshape into (4, 6, 64) and accumulate 9-bin cell histograms via single vectorized bincount (~3x faster!)
     ny, nx = 4, 6
-    b_low_cells = bin_low.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(ny, nx, 64)
-    b_high_cells = bin_high.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(ny, nx, 64)
-    w_low_cells = w_low.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(ny, nx, 64)
-    w_high_cells = w_high.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(ny, nx, 64)
+    n_cells = ny * nx
+    b_low_cells = bin_low.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(n_cells, 64)
+    b_high_cells = bin_high.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(n_cells, 64)
+    w_low_cells = w_low.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(n_cells, 64)
+    w_high_cells = w_high.reshape(ny, 8, nx, 8).transpose(0, 2, 1, 3).reshape(n_cells, 64)
 
-    cell_hist = np.zeros((ny, nx, n_bins), dtype=np.float32)
-    for b in range(n_bins):
-        cell_hist[:, :, b] = (
-            np.sum(np.where(b_low_cells == b, w_low_cells, 0.0), axis=2)
-            + np.sum(np.where(b_high_cells == b, w_high_cells, 0.0), axis=2)
-        )
+    cell_offsets = (np.arange(n_cells, dtype=np.int32) * n_bins)[:, None]
+    flat_low = (cell_offsets + b_low_cells).ravel()
+    flat_high = (cell_offsets + b_high_cells).ravel()
+    total_bins = n_cells * n_bins
+    hist_flat = (
+        np.bincount(flat_low, weights=w_low_cells.ravel(), minlength=total_bins)
+        + np.bincount(flat_high, weights=w_high_cells.ravel(), minlength=total_bins)
+    )
+    cell_hist = hist_flat.astype(np.float32).reshape(ny, nx, n_bins)
 
     # Assemble 2x2 overlapping blocks (3 x 5 x 36)
     blocks = np.concatenate(

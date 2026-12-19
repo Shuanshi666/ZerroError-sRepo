@@ -49,6 +49,51 @@ class LaneNode:
     width_m: float
 
 
+def _segments_intersect_2d(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> bool:
+    """Fast 2D proper segment intersection test (excludes shared endpoints)."""
+    ax, ay = a2[0] - a1[0], a2[1] - a1[1]
+    bx, by = b2[0] - b1[0], b2[1] - b1[1]
+    denom = ax * by - ay * bx
+    if abs(denom) < 1e-9:
+        return False
+    cx, cy = b1[0] - a1[0], b1[1] - a1[1]
+    t = (cx * by - cy * bx) / denom
+    u = (cx * ay - cy * ax) / denom
+    return 0.08 < t < 0.92 and 0.02 < u < 0.98
+
+
+def _chord_crosses_hard_border(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    hard_borders: Sequence[np.ndarray],
+) -> bool:
+    """Return True if straight segment p0->p1 crosses any non-crossable solid/yellow border."""
+    if not hard_borders:
+        return False
+    min_x = min(p0[0], p1[0]) - 0.5
+    max_x = max(p0[0], p1[0]) + 0.5
+    min_y = min(p0[1], p1[1]) - 0.5
+    max_y = max(p0[1], p1[1]) + 0.5
+    for bpts in hard_borders:
+        if len(bpts) < 2:
+            continue
+        if float(bpts[:, 0].max()) < min_x or float(bpts[:, 0].min()) > max_x:
+            continue
+        if float(bpts[:, 1].max()) < min_y or float(bpts[:, 1].min()) > max_y:
+            continue
+        for i in range(len(bpts) - 1):
+            b1 = (float(bpts[i, 0]), float(bpts[i, 1]))
+            b2 = (float(bpts[i + 1, 0]), float(bpts[i + 1, 1]))
+            if _segments_intersect_2d(p0, p1, b1, b2):
+                return True
+    return False
+
+
 def extract_yellow_border_segments(roads: Sequence[RoadInfo]) -> list[np.ndarray]:
     """Extract all non-crossable road boundary polylines (yellow outer edge / center solid lines)."""
     segments: list[np.ndarray] = []
@@ -157,10 +202,17 @@ class DynamicRoadGraph:
                 if nk != key:
                     self.adj[key].append((nk, 4.0, "lane_change"))
 
-        # 3. Geometric proximity fallback for roads without explicit successor links (e.g., open junctions)
+        # 3. Geometric proximity fallback ONLY for roads lacking explicit successor links (or tiny seam gaps)
+        # Never create illegal shortcuts across solid/yellow road borders on real multi-road maps!
         all_keys = list(self.nodes.keys())
+        is_large_real_map = len(all_keys) > 40
         for key in all_keys:
             node = self.nodes[key]
+            has_explicit_succ = any(kind == "successor" for _, _, kind in self.adj[key])
+            max_gap = 2.8 if (is_large_real_map and has_explicit_succ) else (12.0 if is_large_real_map else 20.0)
+            max_ang = math.radians(45.0) if (is_large_real_map and has_explicit_succ) else (
+                math.radians(110.0) if is_large_real_map else math.radians(135.0)
+            )
             existing_targets = {dst for dst, _, _ in self.adj[key]}
             for other_key in all_keys:
                 if other_key == key or other_key in existing_targets:
@@ -169,16 +221,17 @@ class DynamicRoadGraph:
                 if other.road_id == node.road_id:
                     continue
                 gap = math.hypot(other.start_xy[0] - node.end_xy[0], other.start_xy[1] - node.end_xy[1])
-                if gap > 20.0:
+                if gap > max_gap:
                     continue
-                # Check forward progression consistency
                 d_ang = abs(angle_diff(other.start_yaw, node.end_yaw))
+                if d_ang > max_ang:
+                    continue
                 if gap > 2.5:
                     conn_ang = math.atan2(other.start_xy[1] - node.end_xy[1], other.start_xy[0] - node.end_xy[0])
-                    if abs(angle_diff(conn_ang, node.end_yaw)) > math.radians(105.0):
+                    if abs(angle_diff(conn_ang, node.end_yaw)) > (math.radians(85.0) if is_large_real_map else math.radians(105.0)):
                         continue
-                if d_ang > math.radians(135.0):
-                    continue
+                    if is_large_real_map and _chord_crosses_hard_border(node.end_xy, other.start_xy, self.hard_borders):
+                        continue
                 self.adj[key].append((other_key, gap + 2.5 * d_ang + 1.5, "geom_link"))
 
     def is_inside_map(self, x: float, y: float, margin: float = 1.5) -> bool:
@@ -272,7 +325,31 @@ class DynamicRoadGraph:
             arr = np.array([[start_xy[0], start_xy[1], 0.0], [goal_xy[0], goal_xy[1], 0.0]], dtype=np.float64)
             return build_reference_path(arr, spacing=spacing, smooth_window=5), []
 
-        goal_set = {k: (score, ps) for score, k, ps in goals}
+        # Penalize goal candidates whose direct tail segment from lane to goal_xy cuts across a non-goal
+        # forbidden zone (e.g., routing straight across a roundabout geofence to reach a blocked north road!)
+        non_goal_forbidden: list[OBB2D] = []
+        for z in forbidden_zones:
+            ex_g, ey_g = world_to_ego(goal_xy[0], goal_xy[1], z.cx, z.cy, z.yaw)
+            if abs(ex_g) > 0.5 * z.length or abs(ey_g) > 0.5 * z.width:
+                non_goal_forbidden.append(z)
+
+        goal_set: dict[str, tuple[float, float]] = {}
+        for score, k, ps in goals:
+            extra_pen = 0.0
+            if non_goal_forbidden and score > 2.5:
+                proj_g = project_point_to_polyline(goal_xy[0], goal_xy[1], self.nodes[k].points)
+                p0x, p0y = proj_g.proj_x, proj_g.proj_y
+                for frac in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
+                    qx = p0x + frac * (goal_xy[0] - p0x)
+                    qy = p0y + frac * (goal_xy[1] - p0y)
+                    for z in non_goal_forbidden:
+                        ex_q, ey_q = world_to_ego(qx, qy, z.cx, z.cy, z.yaw)
+                        if abs(ex_q) <= 0.5 * z.length and abs(ey_q) <= 0.5 * z.width:
+                            extra_pen = 500.0
+                            break
+                    if extra_pen > 0.0:
+                        break
+            goal_set[k] = (score + extra_pen, ps)
         allowed_cache: dict[str, bool] = {}
 
         def _is_allowed(k: str) -> bool:
@@ -382,14 +459,46 @@ class DynamicRoadGraph:
                 if math.hypot(pt[0] - waypoints[-1][0], pt[1] - waypoints[-1][1]) >= 0.45:
                     waypoints.append(pt)
 
-        if math.hypot(goal_xy[0] - waypoints[-1][0], goal_xy[1] - waypoints[-1][1]) >= 0.35:
-            waypoints.append(goal_xy)
+        # On large real maps, only append exact goal_xy if it is close to the legal lane endpoint (<= 4.2 m)
+        # and does not cross a solid border (prevents driving off-road across curbs into buildings!).
+        # On compact maps (<= 40 lanes), keep direct tail connection to support partial-road approaches before zones.
+        goal_tail_d = math.hypot(goal_xy[0] - waypoints[-1][0], goal_xy[1] - waypoints[-1][1])
+        if len(self.nodes) <= 40:
+            if goal_tail_d >= 0.35:
+                waypoints.append(goal_xy)
+        elif 0.35 <= goal_tail_d <= 4.2:
+            if not _chord_crosses_hard_border(waypoints[-1], goal_xy, self.hard_borders):
+                waypoints.append(goal_xy)
 
         if len(waypoints) < 2:
             waypoints = [start_xy, goal_xy]
 
         arr = np.array([[p[0], p[1], 0.0] for p in waypoints], dtype=np.float64)
         return build_reference_path(arr, spacing=spacing, smooth_window=5, smooth_passes=1), road_ids
+
+    def snap_to_legal_road(
+        self,
+        x: float,
+        y: float,
+        blocked_roads: Iterable[str] = (),
+        blocked_lanes: Iterable[str] = (),
+        forbidden_zones: Sequence[OBB2D] = (),
+    ) -> tuple[float, float] | None:
+        """Project `(x, y)` onto the nearest legal drivable lane centerline point."""
+        b_roads = {str(r) for r in blocked_roads}
+        b_lanes = {str(l) for l in blocked_lanes}
+        best_d = float("inf")
+        best_xy: tuple[float, float] | None = None
+        for key, node in self.nodes.items():
+            if node.road_id in b_roads or node.lane_id in b_lanes or key in b_lanes:
+                continue
+            if forbidden_zones and self._node_hits_forbidden(node, forbidden_zones):
+                continue
+            proj = project_point_to_polyline(x, y, node.points)
+            if proj.distance < best_d:
+                best_d = proj.distance
+                best_xy = (proj.proj_x, proj.proj_y)
+        return best_xy
 
 
 def apply_narrow_gate_offsets(
@@ -398,50 +507,64 @@ def apply_narrow_gate_offsets(
     ego_width_m: float,
     hard_borders: Sequence[np.ndarray] = (),
     lateral_margin_m: float = 0.28,
-    border_margin_m: float = 0.18,
+    border_margin_m: float = 0.24,
     max_shift_m: float = 2.6,
     blend_dist_m: float = 11.0,
 ) -> ReferencePath:
-    """Smoothly shift `base_path` laterally around static road barriers / narrow water-barrier gates.
+    """Smoothly shift `base_path` laterally around static road barriers / narrow water-barrier gates."""
+    shifted, _ = apply_narrow_gate_offsets_with_zones(
+        base_path=base_path,
+        static_obbs=static_obbs,
+        ego_width_m=ego_width_m,
+        hard_borders=hard_borders,
+        lateral_margin_m=lateral_margin_m,
+        border_margin_m=border_margin_m,
+        max_shift_m=max_shift_m,
+        blend_dist_m=blend_dist_m,
+    )
+    return shifted
 
-    Essential for Warehouse Logistics where 2.5 m wide trucks must pass 3.17 m net-width gates
-    (0.335 m clearance/side) without colliding with barriers OR touching yellow solid road borders.
-    """
+
+def apply_narrow_gate_offsets_with_zones(
+    base_path: ReferencePath,
+    static_obbs: Sequence[OBB2D],
+    ego_width_m: float,
+    hard_borders: Sequence[np.ndarray] = (),
+    lateral_margin_m: float = 0.28,
+    border_margin_m: float = 0.24,
+    max_shift_m: float = 2.6,
+    blend_dist_m: float = 11.0,
+) -> tuple[ReferencePath, list[tuple[float, float]]]:
+    """Smoothly shift `base_path` around narrow gates strictly inside hard yellow borders, returning gate s-ranges."""
     if len(base_path) < 4 or not static_obbs:
-        return base_path
+        return base_path, []
 
     n = len(base_path)
     half_ego = 0.5 * ego_width_m + lateral_margin_m
     shifts = np.zeros(n, dtype=np.float64)
+    gate_ranges: list[tuple[float, float]] = []
 
-    # First pass: determine required lateral shift near each encroaching static obstacle
     for obb in static_obbs:
         proj = base_path.project(obb.cx, obb.cy)
-        # Skip obstacles far from path corridor
         obs_half_span = 0.5 * math.hypot(obb.length, obb.width)
         if proj.distance > obs_half_span + half_ego + 1.5:
             continue
 
-        # Estimate obstacle lateral extent in path Frenet frame around proj.s
         _, _, _, ph, _, _ = base_path.sample_at_s(proj.s)
         d_ang = obb.yaw - ph
-        # Projected obstacle half-width perpendicular to path & half-length along path
         lat_half = 0.5 * (abs(obb.length * math.sin(d_ang)) + abs(obb.width * math.cos(d_ang)))
         lon_half = 0.5 * (abs(obb.length * math.cos(d_ang)) + abs(obb.width * math.sin(d_ang)))
 
-        obs_d = proj.d  # +left, -right of path
+        obs_d = proj.d
         obs_left = obs_d + lat_half
         obs_right = obs_d - lat_half
 
-        # Does this obstacle encroach on ego corridor [-half_ego, +half_ego]?
         if obs_right > half_ego or obs_left < -half_ego:
             continue
 
-        # Candidate pass-left shift vs pass-right shift
         need_left = obs_left + half_ego
         need_right = obs_right - half_ego
 
-        # Estimate available lateral clearance to hard yellow borders on left (+) and right (-)
         left_limit = max_shift_m
         right_limit = -max_shift_m
         if hard_borders:
@@ -460,22 +583,25 @@ def apply_narrow_gate_offsets(
                 elif b_d < -0.3:
                     right_limit = max(right_limit, b_d + 0.5 * ego_width_m + border_margin_m)
 
+        safe_lo = min(0.0, right_limit)
+        safe_hi = max(0.0, left_limit)
         left_clear = left_limit - need_left
         right_clear = need_right - right_limit
 
         if left_clear >= right_clear and left_limit > obs_left + 0.5 * ego_width_m:
-            # Center inside passable left window [obs_left + half_ego_tight, left_limit]
             target_shift = clamp(0.5 * (obs_left + 0.5 * ego_width_m + left_limit), need_left, max(need_left, left_limit))
-            target_shift = clamp(target_shift, -max_shift_m, max_shift_m)
+            target_shift = clamp(target_shift, safe_lo, safe_hi)
         elif right_limit < obs_right - 0.5 * ego_width_m:
             target_shift = clamp(0.5 * (obs_right - 0.5 * ego_width_m + right_limit), min(need_right, right_limit), need_right)
-            target_shift = clamp(target_shift, -max_shift_m, max_shift_m)
+            target_shift = clamp(target_shift, safe_lo, safe_hi)
         else:
-            # Pick whichever side has less squeeze
-            target_shift = clamp(need_left if left_clear >= right_clear else need_right, -max_shift_m, max_shift_m)
+            # Strictly respect yellow solid borders even in tight squeeze (never cross hard border!)
+            raw_shift = need_left if left_clear >= right_clear else need_right
+            target_shift = clamp(raw_shift, safe_lo, safe_hi)
 
         s_lo = proj.s - lon_half - 1.5
         s_hi = proj.s + lon_half + 1.5
+        gate_ranges.append((max(0.0, s_lo - 6.0), s_hi + 4.0))
         for i in range(n):
             si = float(base_path.s[i])
             if s_lo <= si <= s_hi:
@@ -493,9 +619,8 @@ def apply_narrow_gate_offsets(
                 shifts[i] = cand
 
     if float(np.max(np.abs(shifts))) < 0.05:
-        return base_path
+        return base_path, gate_ranges
 
-    # Apply smooth lateral offsets along base_path normals
     new_pts = base_path.points.copy()
     for i in range(n):
         d = float(shifts[i])
@@ -505,4 +630,4 @@ def apply_narrow_gate_offsets(
         new_pts[i, 0] += -math.sin(hdg) * d
         new_pts[i, 1] += math.cos(hdg) * d
 
-    return build_reference_path(new_pts, spacing=0.5, smooth_window=7, smooth_passes=1)
+    return build_reference_path(new_pts, spacing=0.5, smooth_window=7, smooth_passes=1), gate_ranges

@@ -132,7 +132,7 @@ def _is_roundabout_object(obj: ScenarioSharedTaskObject) -> bool:
 class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
     """Unified zero-hardcode coordinator for Bonded Warehouse Logistics (v1 / v2 / v3)."""
 
-    def __init__(self, cruise_speed_kmh: float = 52.0) -> None:
+    def __init__(self, cruise_speed_kmh: float = 36.0) -> None:
         self.cruise_speed_mps = min(56.0, max(15.0, cruise_speed_kmh)) / 3.6
         self.static_data: MultiVehicleSceneStaticData | None = None
         self.task_def: ScenarioTaskDefinition | None = None
@@ -159,6 +159,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         self._roundabout_id: str = "Roundabout"
         self._roundabout_xy: tuple[float, float] | None = None
         self._roundabout_radius_m: float = 12.0
+        self._roundabout_explicit_size: bool = False
         self._roundabout_road_ids: set[str] = set()
         self._rb_stage: dict[str, RoundaboutStage] = {}
         self._rb_entry_xy: dict[str, tuple[float, float]] = {}
@@ -168,6 +169,11 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         self._berth_assignment: dict[str, str] = {}
         self._delivered_berths: set[str] = set()
         self._delivered_transporters: set[str] = set()
+
+        # Active exploration sweep queues for hidden (lv0) signals & roadblocks
+        self._search_waypoints: dict[str, list[tuple[float, float]]] = {}  # obj_id -> sweep points
+        self._search_cursor: dict[tuple[str, str], int] = {}  # (vid, obj_id) -> index
+        self._seen_obj_xy: dict[str, tuple[float, float]] = {}  # exact xy spotted in visible_objects
 
         self._interact_cooldown: dict[tuple[str, str, str], float] = {}
         self._known_speed_zone_ids: set[str] = set()
@@ -197,6 +203,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                 self._roundabout_id = obj.object_id
                 self._roundabout_xy = _obj_xy(obj)
                 if obj.length_m > 4.0 or obj.width_m > 4.0:
+                    self._roundabout_explicit_size = True
                     self._roundabout_radius_m = max(8.0, 0.5 * max(float(obj.length_m), float(obj.width_m)) + 2.0)
                 for rid in obj.road_ids or []:
                     self._roundabout_road_ids.add(str(rid))
@@ -257,14 +264,65 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                 )
                 self._known_speed_zone_ids.add(zid)
 
-        # 4. Identify roundabout roads geometrically if not explicitly listed in road_ids
+        # 4. Dynamically infer true roundabout outer radius & block ALL ring + entry roads (anti-zero-out!)
         if self._roundabout_xy is not None:
             rx, ry = self._roundabout_xy
+            is_large_map = len(static_data.roads or []) > 30
+            if not self._roundabout_explicit_size:
+                ring_outer_r = 0.0
+                stopline_r = 0.0
+                for rd in static_data.roads or []:
+                    for sl_p in rd.stop_line or []:
+                        d_sl = math.hypot(float(sl_p.x) - rx, float(sl_p.y) - ry)
+                        if 10.0 <= d_sl <= 48.0:
+                            stopline_r = max(stopline_r, d_sl)
+                    for ln in rd.lanes or []:
+                        pts = ln.path_points or []
+                        if len(pts) < 2:
+                            continue
+                        for i in range(len(pts) - 1):
+                            p0, p1 = pts[i], pts[i + 1]
+                            mx = 0.5 * (float(p0.x) + float(p1.x))
+                            my = 0.5 * (float(p0.y) + float(p1.y))
+                            rad = math.hypot(mx - rx, my - ry)
+                            if 8.0 <= rad <= 42.0:
+                                dx, dy = float(p1.x) - float(p0.x), float(p1.y) - float(p0.y)
+                                seg_l = math.hypot(dx, dy)
+                                if seg_l > 0.2:
+                                    # Tangential ring segments have |dot(radial_unit, tangent_unit)| < 0.45
+                                    radial_dot = abs(((mx - rx) * dx + (my - ry) * dy) / (rad * seg_l))
+                                    if radial_dot < 0.45:
+                                        ring_outer_r = max(ring_outer_r, rad)
+                # Real 3-lane roundabout outer entry stop lines sit around ~26-30 m from center
+                self._roundabout_radius_m = max(
+                    ring_outer_r + 3.5 if ring_outer_r > 0.0 else 0.0,
+                    stopline_r + 2.0 if stopline_r > 0.0 else 0.0,
+                    29.0 if is_large_map else 12.0,
+                )
+
+            block_r = self._roundabout_radius_m + (3.5 if is_large_map else 3.0)
             for rd in static_data.roads or []:
+                rid = str(rd.id)
+                if "roundabout" in rid.lower():
+                    self._roundabout_road_ids.add(rid)
+                    continue
                 mx = 0.5 * (float(rd.begin_pos.x) + float(rd.end_pos.x))
                 my = 0.5 * (float(rd.begin_pos.y) + float(rd.end_pos.y))
-                if math.hypot(mx - rx, my - ry) <= self._roundabout_radius_m + 3.0 or "roundabout" in str(rd.id).lower():
-                    self._roundabout_road_ids.add(str(rd.id))
+                if math.hypot(mx - rx, my - ry) <= block_r:
+                    self._roundabout_road_ids.add(rid)
+                    continue
+                # Also block any road whose lane points enter inside the roundabout radius
+                if is_large_map:
+                    hit_rb = False
+                    for ln in rd.lanes or []:
+                        for p in (ln.path_points or [])[:: max(1, len(ln.path_points or []) // 6)]:
+                            if math.hypot(float(p.x) - rx, float(p.y) - ry) <= self._roundabout_radius_m + 1.5:
+                                hit_rb = True
+                                break
+                        if hit_rb:
+                            break
+                    if hit_rb:
+                        self._roundabout_road_ids.add(rid)
 
         self.fleet = FleetMotionController(
             static_data=static_data,
@@ -285,13 +343,15 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         self.all_vehicle_ids = self.transporter_ids + self.signal_car_ids
 
         logger.info(
-            "WarehouseLogisticsCoordinator initialized (fleet %dT+%dS): trucks=%s signals=%s roundabout=%s@%s must_pass=%s@%s speed_zones=%d",
+            "WarehouseLogisticsCoordinator initialized (fleet %dT+%dS): trucks=%s signals=%s roundabout=%s@%s(r=%.1fm,blocked_roads=%d) must_pass=%s@%s speed_zones=%d",
             len(self.transporter_ids),
             len(self.signal_car_ids),
             self.transporter_ids,
             self.signal_car_ids,
             self._roundabout_id,
             self._roundabout_xy,
+            self._roundabout_radius_m,
+            len(self._roundabout_road_ids),
             self._must_pass_id,
             self._must_pass_xy,
             len(speed_zones),
@@ -421,22 +481,137 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         ego_xy: tuple[float, float],
     ) -> tuple[tuple[float, float], tuple[float, float]]:
         assert self._roundabout_xy is not None
+        assert self.road_graph is not None
         rx, ry = self._roundabout_xy
         if vid in self._rb_entry_xy and vid in self._rb_exit_xy:
             return self._rb_entry_xy[vid], self._rb_exit_xy[vid]
 
-        # Align entry/exit along axis connecting ego to roundabout center (snapped to nearest road approach)
         dx = rx - ego_xy[0]
         dy = ry - ego_xy[1]
         norm = max(1e-3, math.hypot(dx, dy))
         ux, uy = dx / norm, dy / norm
-        standoff = self._roundabout_radius_m + 4.5
-        entry_xy = (rx - standoff * ux, ry - standoff * uy)
-        exit_xy = (rx + (standoff + 3.0) * ux, ry + (standoff + 3.0) * uy)
+        is_large_map = len(self.static_data.roads or []) > 30 if self.static_data else False
+        standoff = self._roundabout_radius_m + (7.5 if is_large_map else 4.5)
+        raw_entry = (rx - standoff * ux, ry - standoff * uy)
+        raw_exit = (rx + (standoff + 3.0) * ux, ry + (standoff + 3.0) * uy)
+
+        # On large real maps, snap entry_xy/exit_xy onto a nearby legal non-roundabout approach/exit road outside stop line!
+        entry_xy = raw_entry
+        exit_xy = raw_exit
+        if is_large_map:
+            rb_blocked = set(self._blocked_roads) | set(self._roundabout_road_ids)
+            snapped_entry = self.road_graph.snap_to_legal_road(raw_entry[0], raw_entry[1], blocked_roads=rb_blocked)
+            if (
+                snapped_entry is not None
+                and math.hypot(snapped_entry[0] - rx, snapped_entry[1] - ry) >= self._roundabout_radius_m + 3.5
+                and math.hypot(snapped_entry[0] - raw_entry[0], snapped_entry[1] - raw_entry[1]) <= 18.0
+            ):
+                entry_xy = snapped_entry
+
+            snapped_exit = self.road_graph.snap_to_legal_road(raw_exit[0], raw_exit[1], blocked_roads=rb_blocked)
+            if (
+                snapped_exit is not None
+                and math.hypot(snapped_exit[0] - rx, snapped_exit[1] - ry) >= self._roundabout_radius_m + 3.5
+                and math.hypot(snapped_exit[0] - raw_exit[0], snapped_exit[1] - raw_exit[1]) <= 18.0
+            ):
+                exit_xy = snapped_exit
 
         self._rb_entry_xy[vid] = entry_xy
         self._rb_exit_xy[vid] = exit_xy
         return entry_xy, exit_xy
+
+    def _get_search_target_for_hidden_object(
+        self,
+        vid: str,
+        obj: ScenarioSharedTaskObject,
+        ego_xy: tuple[float, float],
+        blocked_roads: set[str],
+        forbidden_zones: list[OBB2D],
+    ) -> tuple[float, float] | None:
+        """Return the next legal on-road coverage-sweep waypoint to locate a `pos=hidden` (lv0) object."""
+        assert self.road_graph is not None
+        oid = obj.object_id
+        # If any vehicle already spotted exact coordinates in visible_objects, drive directly there!
+        if oid in self._seen_obj_xy:
+            return self._seen_obj_xy[oid]
+        if obj.position is not None:
+            return float(obj.position.x), float(obj.position.y)
+
+        wps = self._search_waypoints.get(oid)
+        if not wps:
+            reg = obj.uncertainty_region
+            candidates: list[tuple[float, float]] = []
+            for key, node in self.road_graph.nodes.items():
+                if node.road_id in blocked_roads or node.lane_id in self._blocked_lanes or key in self._blocked_lanes:
+                    continue
+                if forbidden_zones and self.road_graph._node_hits_forbidden(node, forbidden_zones):
+                    continue
+                mid_idx = len(node.points) // 2
+                mx, my = float(node.points[mid_idx, 0]), float(node.points[mid_idx, 1])
+                if reg is not None:
+                    pad = 18.0
+                    if reg.minimum is not None and reg.maximum is not None:
+                        if not (
+                            float(reg.minimum.x) - pad <= mx <= float(reg.maximum.x) + pad
+                            and float(reg.minimum.y) - pad <= my <= float(reg.maximum.y) + pad
+                        ):
+                            continue
+                    elif reg.center is not None and (reg.radius_m or reg.diameter_m):
+                        rad = float(reg.radius_m or (0.5 * float(reg.diameter_m or 60.0))) + pad
+                        if math.hypot(mx - float(reg.center.x), my - float(reg.center.y)) > rad:
+                            continue
+                candidates.append((mx, my))
+
+            if not candidates:
+                # Fallback: sample across all non-roundabout legal roads
+                for key, node in self.road_graph.nodes.items():
+                    if node.road_id in blocked_roads:
+                        continue
+                    mid_idx = len(node.points) // 2
+                    candidates.append((float(node.points[mid_idx, 0]), float(node.points[mid_idx, 1])))
+
+            # Downsample to ~30 m spacing (matches 30 m sensor radius!) and order nearest-neighbor
+            spaced: list[tuple[float, float]] = []
+            for pt in candidates:
+                if all(math.hypot(pt[0] - q[0], pt[1] - q[1]) >= 28.0 for q in spaced):
+                    spaced.append(pt)
+
+            ordered: list[tuple[float, float]] = []
+            cur = ego_xy
+            rem = list(spaced)
+            while rem:
+                nxt = min(rem, key=lambda p: math.hypot(p[0] - cur[0], p[1] - cur[1]))
+                ordered.append(nxt)
+                rem.remove(nxt)
+                cur = nxt
+
+            if not ordered:
+                fallback = _obj_xy(obj)
+                if fallback is not None:
+                    snapped = self.road_graph.snap_to_legal_road(
+                        fallback[0], fallback[1], blocked_roads=blocked_roads, forbidden_zones=forbidden_zones
+                    )
+                    ordered = [snapped or fallback]
+
+            wps = ordered
+            self._search_waypoints[oid] = wps
+
+        if not wps:
+            return None
+
+        c_key = (vid, oid)
+        if c_key not in self._search_cursor:
+            # Spread multiple searching vehicles to opposite ends of the sweep queue for 2x faster discovery!
+            v_idx = self.all_vehicle_ids.index(vid) if vid in self.all_vehicle_ids else 0
+            self._search_cursor[c_key] = (v_idx * max(1, len(wps) // max(1, len(self.all_vehicle_ids)))) % len(wps)
+
+        idx = self._search_cursor[c_key] % len(wps)
+        target = wps[idx]
+        if math.hypot(ego_xy[0] - target[0], ego_xy[1] - target[1]) <= 13.0:
+            idx = (idx + 1) % len(wps)
+            self._search_cursor[c_key] = idx
+            target = wps[idx]
+        return target
 
     def _vehicle_fully_outside_roundabout(self, st: ScenarioVehicleState, mv_len: float, mv_w: float) -> bool:
         assert self._roundabout_xy is not None
@@ -525,10 +700,24 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             and task_state.verified_signal_count >= task_state.total_signal_count
         )
 
+        # Record exact coordinates of any visible task objects & opportunistically submit observation tokens
+        for vid, obs in observations.items():
+            for item in obs.visible_objects or []:
+                if item.position is not None:
+                    self._seen_obj_xy[item.object_id] = (float(item.position.x), float(item.position.y))
+                token = (item.observation_token or "").strip()
+                if token:
+                    shared = shared_map.get(item.object_id)
+                    if shared is None or shared.information_level_index < 3:
+                        if self._can_interact(vid, item.object_id, "report_observation", elapsed_s, min_gap=0.8):
+                            self._safe_interact(api, vid, item.object_id, "report_observation", {"observation_token": token})
+
         # Roundabout hard geofence (ALWAYS applied to signal cars, and applied to unauthorized trucks!)
         rb_geofence: list[OBB2D] = []
         if self._roundabout_xy is not None:
-            diam = 2.0 * (self._roundabout_radius_m + 0.8)
+            is_large_map = len(self.static_data.roads or []) > 30 if self.static_data else False
+            pad_m = 2.5 if is_large_map else 0.8
+            diam = 2.0 * (self._roundabout_radius_m + pad_m)
             rb_geofence.append(OBB2D(self._roundabout_xy[0], self._roundabout_xy[1], 0.0, diam, diam))
 
         signal_car_blocked_roads = set(self._blocked_roads) | set(self._roundabout_road_ids)
@@ -575,21 +764,23 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         # =====================================================================
         # A. SIGNAL CAR PARALLEL DISPATCH: Signals A->B->C | Must-Pass O | Roadblock F Scan
         # =====================================================================
-        # 1. Dispatch closest signal car to active Signal A/B/C
-        if next_signal is not None and next_signal.object_id not in self._verified_signals:
-            sig_xy = _obj_xy(next_signal)
-            if sig_xy is not None and self.signal_car_ids:
+        # 1. Dispatch closest signal car to active Signal A/B/C (exact xy OR active legal-road sweep if hidden!)
+        if next_signal is not None and next_signal.object_id not in self._verified_signals and self.signal_car_ids:
+            known_sig_xy = self._seen_obj_xy.get(next_signal.object_id) or (
+                (float(next_signal.position.x), float(next_signal.position.y)) if next_signal.position is not None else None
+            )
+            if known_sig_xy is not None:
                 best_s = min(
                     self.signal_car_ids,
                     key=lambda vid: math.hypot(
-                        float(states[vid].pose.pos_x) - sig_xy[0], float(states[vid].pose.pos_y) - sig_xy[1]
+                        float(states[vid].pose.pos_x) - known_sig_xy[0], float(states[vid].pose.pos_y) - known_sig_xy[1]
                     )
                     if vid in states
                     else 1e9,
                 )
                 assigned_signal_cars.add(best_s)
                 goals[best_s] = VehicleGoal(
-                    goal_xy=sig_xy,
+                    goal_xy=known_sig_xy,
                     stop_at_goal=True,
                     stop_radius_m=3.5,
                     speed_limit_mps=self.cruise_speed_mps,
@@ -599,6 +790,31 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                     forbidden_zones=signal_car_forbidden,
                     obey_traffic_lights=True,
                 )
+            else:
+                # Signal is lv0 / pos=hidden -> actively sweep legal roads inside uncertainty region / map!
+                best_s = self.signal_car_ids[0]
+                st_s = states.get(best_s)
+                if st_s is not None:
+                    sweep_xy = self._get_search_target_for_hidden_object(
+                        best_s,
+                        next_signal,
+                        (float(st_s.pose.pos_x), float(st_s.pose.pos_y)),
+                        signal_car_blocked_roads,
+                        signal_car_forbidden,
+                    )
+                    if sweep_xy is not None:
+                        assigned_signal_cars.add(best_s)
+                        goals[best_s] = VehicleGoal(
+                            goal_xy=sweep_xy,
+                            stop_at_goal=False,
+                            stop_radius_m=4.0,
+                            speed_limit_mps=self.cruise_speed_mps,
+                            priority=7,
+                            blocked_roads=signal_car_blocked_roads,
+                            blocked_lanes=set(self._blocked_lanes),
+                            forbidden_zones=signal_car_forbidden,
+                            obey_traffic_lights=True,
+                        )
 
         # 2. Dispatch closest available signal car to Roadblock F scan (once 3 signals confirmed)
         if (all_signals_done or task_state.roadblock_active) and not self._roadblock_scanned and rb_shared is not None:
@@ -673,7 +889,61 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                         obey_traffic_lights=True,
                     )
                     continue
-            goals[vid] = VehicleGoal(force_hold=True, priority=1)
+            # Idle signal car: if parked near an undelivered berth or active truck corridor, pull clear so trucks never deadlock!
+            st_s = states.get(vid)
+            yield_xy: tuple[float, float] | None = None
+            if st_s is not None and self.road_graph is not None:
+                sx, sy = float(st_s.pose.pos_x), float(st_s.pose.pos_y)
+                berth_pts = [
+                    bxy
+                    for o in shared_map.values()
+                    if ((o.object_type or "").lower() == "berth" or "berth" in (o.object_id or "").lower())
+                    and o.object_id not in self._delivered_berths
+                    for bxy in (_obj_xy(o),)
+                    if bxy is not None
+                ]
+                truck_pts = [
+                    (float(states[tid].pose.pos_x), float(states[tid].pose.pos_y))
+                    for tid in self.transporter_ids
+                    if tid in states and tid not in self._delivered_transporters
+                ]
+                near_berth = any(math.hypot(sx - bx, sy - by) <= 20.0 for bx, by in berth_pts)
+                near_truck = any(math.hypot(sx - tx, sy - ty) <= 16.0 for tx, ty in truck_pts)
+                if near_berth or near_truck:
+                    best_cand: tuple[float, tuple[float, float]] | None = None
+                    for key, node in self.road_graph.nodes.items():
+                        if node.road_id in signal_car_blocked_roads or node.lane_id in self._blocked_lanes or key in self._blocked_lanes:
+                            continue
+                        if signal_car_forbidden and self.road_graph._node_hits_forbidden(node, signal_car_forbidden):
+                            continue
+                        for frac in (0.25, 0.5, 0.75):
+                            pidx = min(len(node.points) - 1, int(frac * (len(node.points) - 1)))
+                            cx, cy = float(node.points[pidx, 0]), float(node.points[pidx, 1])
+                            if any(math.hypot(cx - bx, cy - by) < 25.0 for bx, by in berth_pts):
+                                continue
+                            if any(math.hypot(cx - tx, cy - ty) < 18.0 for tx, ty in truck_pts):
+                                continue
+                            if self._roundabout_xy is not None and math.hypot(cx - self._roundabout_xy[0], cy - self._roundabout_xy[1]) < self._roundabout_radius_m + 6.0:
+                                continue
+                            d_cur = math.hypot(cx - sx, cy - sy)
+                            if best_cand is None or d_cur < best_cand[0]:
+                                best_cand = (d_cur, (cx, cy))
+                    if best_cand is not None:
+                        yield_xy = best_cand[1]
+            if yield_xy is not None:
+                goals[vid] = VehicleGoal(
+                    goal_xy=yield_xy,
+                    stop_at_goal=True,
+                    stop_radius_m=3.0,
+                    speed_limit_mps=self.cruise_speed_mps,
+                    priority=2,
+                    blocked_roads=signal_car_blocked_roads,
+                    blocked_lanes=set(self._blocked_lanes),
+                    forbidden_zones=signal_car_forbidden,
+                    obey_traffic_lights=True,
+                )
+            else:
+                goals[vid] = VehicleGoal(force_hold=True, priority=1)
 
         # =====================================================================
         # B. TRANSPORTER (TRUCK) DISPATCH: Roundabout Mutex -> Optimal Berth Delivery
@@ -710,18 +980,38 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                     if self._roadblock_scanned:
                         stage = RoundaboutStage.STAGE_ENTRY
                         self._rb_stage[tid] = stage
-                    goals[tid] = VehicleGoal(
-                        goal_xy=entry_xy,
-                        stop_at_goal=True,
-                        stop_radius_m=2.0,
-                        speed_limit_mps=self.cruise_speed_mps,
-                        priority=9,
-                        blocked_roads=set(self._blocked_roads) | set(self._roundabout_road_ids),
-                        blocked_lanes=set(self._blocked_lanes),
-                        forbidden_zones=list(self._closed_road_zones) + list(rb_geofence),
-                        obey_traffic_lights=True,
-                    )
-                    continue
+                    else:
+                        # Before roadblock is scanned, NEVER drive unauthorized trucks right up to the roundabout
+                        # on real maps when Signal A/B/C are still hidden — instead help sweep/find signals safely!
+                        if next_signal is not None and next_signal.position is None and next_signal.object_id not in self._seen_obj_xy:
+                            sweep_xy = self._get_search_target_for_hidden_object(
+                                tid, next_signal, (tx, ty), signal_car_blocked_roads, signal_car_forbidden
+                            )
+                            if sweep_xy is not None:
+                                goals[tid] = VehicleGoal(
+                                    goal_xy=sweep_xy,
+                                    stop_at_goal=False,
+                                    stop_radius_m=4.0,
+                                    speed_limit_mps=self.cruise_speed_mps,
+                                    priority=9,
+                                    blocked_roads=signal_car_blocked_roads,
+                                    blocked_lanes=set(self._blocked_lanes),
+                                    forbidden_zones=signal_car_forbidden,
+                                    obey_traffic_lights=True,
+                                )
+                                continue
+                        goals[tid] = VehicleGoal(
+                            goal_xy=entry_xy,
+                            stop_at_goal=True,
+                            stop_radius_m=2.5,
+                            speed_limit_mps=self.cruise_speed_mps,
+                            priority=9,
+                            blocked_roads=signal_car_blocked_roads,
+                            blocked_lanes=set(self._blocked_lanes),
+                            forbidden_zones=signal_car_forbidden,
+                            obey_traffic_lights=True,
+                        )
+                        continue
 
                 if stage == RoundaboutStage.STAGE_ENTRY:
                     if task_state.intersection_owner == tid:
@@ -847,7 +1137,7 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9100)
     parser.add_argument("--listen", action="store_true", help="Wait for MetaCar Player to actively connect.")
-    parser.add_argument("--speed-kmh", type=float, default=52.0, help="Global cruise cap (<60 km/h).")
+    parser.add_argument("--speed-kmh", type=float, default=36.0, help="Global cruise cap (<60 km/h).")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

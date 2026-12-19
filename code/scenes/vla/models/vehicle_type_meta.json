@@ -18,13 +18,13 @@
     "truck": 1.0,
     "bus": 1.0
   },
-  "n_train": 1800,
-  "n_val": 450,
+  "n_train": 2000,
+  "n_val": 500,
   "n_real_samples": 0,
   "input_dim": 568,
   "hidden_dim": 96,
-  "model_size_kb": 848.93,
-  "avg_inference_ms": 4.807,
-  "train_elapsed_s": 42.88,
+  "model_size_kb": 846.63,
+  "avg_inference_ms": 3.925,
+  "train_elapsed_s": 57.57,
   "seed": 42
 }

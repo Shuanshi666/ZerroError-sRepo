@@ -41,7 +41,6 @@ from core import (  # noqa: E402
     BaseSceneController,
     CoreConfig,
     LateralController,
-    LongitudinalController,
     OBB2D,
     ReferencePath,
     SingleVehicleRunner,
@@ -51,6 +50,7 @@ from core import (  # noqa: E402
     obb_distance,
     project_obstacles,
 )
+from robust_longitudinal import RobustLongitudinalController  # noqa: E402
 from scenes.vla.vla_camera_projection import (  # noqa: E402
     CropCollector,
     extract_badge_subcrops,
@@ -114,7 +114,7 @@ class VLAParkingViolationController(BaseSceneController):
     ) -> None:
         super().__init__(config or _build_vla_patrol_config())
         self.lat_ctrl = LateralController(self.config.vehicle, self.config.lateral)
-        self.lon_ctrl = LongitudinalController(self.config.vehicle, self.config.longitudinal)
+        self.lon_ctrl = RobustLongitudinalController(self.config.vehicle, self.config.longitudinal)
         self.ocr = ocr or SignboardOCR(min_score=0.35, enhance_contrast=False)
         self.static_tracker = StaticVehicleTracker(speed_thresh_mps=0.25, disp_thresh_m=0.65, min_confirm_frames=2)
         self.sticker_tracker = StickerIDTracker(min_votes=2)
@@ -163,6 +163,9 @@ class VLAParkingViolationController(BaseSceneController):
         self._nav_path = None
         self._submitted_output = None
         self._visited_targets = set()
+
+        if isinstance(self.ocr, SignboardOCR):
+            self.ocr.warm_up()
 
         vla_ext = static_data.vla_extension if static_data else None
         if vla_ext is not None:

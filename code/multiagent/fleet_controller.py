@@ -25,7 +25,7 @@ from core import (
     LateralConfig,
     LateralController,
     LongitudinalConfig,
-    LongitudinalController,
+    LongitudinalState,
     OBB2D,
     ReferencePath,
     VehicleConfig,
@@ -38,7 +38,8 @@ from core import (
     project_point_to_polyline,
     world_to_ego,
 )
-from .road_graph import DynamicRoadGraph, apply_narrow_gate_offsets
+from robust_longitudinal import RobustLongitudinalController
+from .road_graph import DynamicRoadGraph, apply_narrow_gate_offsets_with_zones
 
 
 @dataclass(frozen=True)
@@ -105,27 +106,35 @@ class ManagedVehicle:
             precision_stop_tol=0.20,
         )
         self.config = CoreConfig(vehicle=veh_cfg, lateral=lat_cfg, longitudinal=lon_cfg)
+        self._base_min_lookahead = lat_cfg.min_lookahead
+        self._base_k_stanley = lat_cfg.k_stanley
         self.lat_ctrl = LateralController(veh_cfg, lat_cfg)
-        self.lon_ctrl = LongitudinalController(veh_cfg, lon_cfg)
+        self.lon_ctrl = RobustLongitudinalController(veh_cfg, lon_cfg, low_rate_mode=False, disable_kickdown_probe=True)
 
         self.active_path: ReferencePath | None = None
         self.active_road_ids: list[str] = []
+        self.narrow_gate_ranges: list[tuple[float, float]] = []
         self._last_goal_xy: tuple[float, float] | None = None
         self._last_block_sig: tuple[int, int, int] = (0, 0, 0)
         self._replan_cooldown: float = 0.0
         self._stall_timer: float = 0.0
+        self._phys_stall_timer: float = 0.0
         self._reverse_recover_timer: float = 0.0
         self._reverse_steer: float = 0.0
+        self._prev_steer_cmd: float = 0.0
 
     def reset(self) -> None:
         self.lat_ctrl.reset()
         self.lon_ctrl.reset()
         self.active_path = None
         self.active_road_ids = []
+        self.narrow_gate_ranges = []
         self._last_goal_xy = None
         self._replan_cooldown = 0.0
         self._stall_timer = 0.0
+        self._phys_stall_timer = 0.0
         self._reverse_recover_timer = 0.0
+        self._prev_steer_cmd = 0.0
 
 
 class FleetMotionController:
@@ -241,13 +250,22 @@ class FleetMotionController:
         path: ReferencePath,
         ego_s: float,
         signals: Sequence[ScenarioTrafficSignalState],
-    ) -> float | None:
-        """Return required stop distance before an active red/yellow/expiring-green stop line."""
+        dt_eff: float = 0.05,
+    ) -> tuple[float | None, float | None]:
+        """Return `(stop_distance, approach_speed_cap)` for upcoming traffic lights.
+
+        Uses explicit `rd.stop_line` when present, falling back to downstream lane endpoint
+        so signalized approaches without `stop_line` points are never missed; uses generous
+        standoff + latency margin so 3-5 Hz multiagent vehicles NEVER overshoot the stop line!
+        """
         if not signals or not self.static_data.roads:
-            return None
+            return None, None
 
         sig_by_road = {str(s.road_id): s for s in signals}
         best_stop: float | None = None
+        approach_cap: float | None = None
+        standoff_m = 2.8 if dt_eff > 0.08 else 1.8
+        green_margin_s = 2.2 if dt_eff > 0.08 else 1.3
 
         for rd in self.static_data.roads:
             rid = str(rd.id)
@@ -255,36 +273,54 @@ class FleetMotionController:
             if sig is None:
                 continue
             sl_pts = rd.stop_line or []
-            if not sl_pts:
-                continue
-            sx = sum(float(p.x) for p in sl_pts) / len(sl_pts)
-            sy = sum(float(p.y) for p in sl_pts) / len(sl_pts)
+            if sl_pts:
+                sx = sum(float(p.x) for p in sl_pts) / len(sl_pts)
+                sy = sum(float(p.y) for p in sl_pts) / len(sl_pts)
+            else:
+                # Fallback to downstream road/lane exit endpoint when stop_line array is empty
+                lane_ends = [
+                    (float(ln.path_points[-1].x), float(ln.path_points[-1].y))
+                    for ln in (rd.lanes or [])
+                    if ln.path_points and len(ln.path_points) >= 2
+                ]
+                if lane_ends:
+                    sx = sum(p[0] for p in lane_ends) / len(lane_ends)
+                    sy = sum(p[1] for p in lane_ends) / len(lane_ends)
+                else:
+                    sx, sy = float(rd.end_pos.x), float(rd.end_pos.y)
+
             proj = path.project(sx, sy)
             rel_s = proj.s - ego_s
-            if proj.distance > 6.0 or rel_s < 0.5 or rel_s > 45.0:
+            # Check from slightly behind bumper (to keep holding if already near line) up to 62 m ahead
+            if proj.distance > 6.5 or rel_s < (0.5 * ego_len - 0.35) or rel_s > 62.0:
                 continue
 
-            # Check heading alignment with road direction so cross-road stop lines are ignored
+            # Compare road heading against path tangent at stop line (robust even during turns!)
+            _, _, _, path_h_sl, _, _ = path.sample_at_s(min(max(proj.s, 0.0), path.total_length))
             rd_yaw = math.atan2(float(rd.end_pos.y) - float(rd.begin_pos.y), float(rd.end_pos.x) - float(rd.begin_pos.x))
-            if abs(angle_diff(rd_yaw, ego_yaw)) > math.radians(65.0):
+            if abs(angle_diff(rd_yaw, path_h_sl)) > math.radians(60.0):
                 continue
 
             nose_dist = max(0.0, rel_s - 0.5 * ego_len)
+            # Moderate approach speed entering signalized intersection (critical at 3-5 Hz!)
+            if nose_dist <= 40.0:
+                cap = 7.8 if dt_eff > 0.08 else 10.5
+                approach_cap = min(approach_cap, cap) if approach_cap is not None else cap
+
             must_stop = False
             if sig.color in ("red", "yellow"):
                 must_stop = True
             elif sig.color == "green":
-                # Pre-stop if green will turn yellow before vehicle nose crosses the stop line!
-                eta = nose_dist / max(ego_speed, 2.0)
-                if float(sig.seconds_until_change) < eta + 1.1:
+                eta = nose_dist / max(ego_speed, 2.2)
+                if float(sig.seconds_until_change) < eta + green_margin_s:
                     must_stop = True
 
             if must_stop:
-                stop_target = max(0.0, nose_dist - 1.5)
+                stop_target = max(0.0, nose_dist - standoff_m)
                 if best_stop is None or stop_target < best_stop:
                     best_stop = stop_target
 
-        return best_stop
+        return best_stop, approach_cap
 
     def _compute_zone_speed_limit(
         self,
@@ -349,14 +385,16 @@ class FleetMotionController:
         all_states: Mapping[str, ScenarioVehicleState],
         all_goals: Mapping[str, VehicleGoal],
         dynamic_obs: Sequence[tuple[OBB2D, float, float]],
-    ) -> tuple[float | None, bool]:
+    ) -> tuple[float | None, bool, bool]:
         """Predict spatiotemporal conflicts with other controlled cars and dynamic traffic.
 
-        Returns `(stop_distance_or_None, head_on_with_fleet_car)`.
+        Returns `(stop_distance_or_None, head_on_with_fleet_car, parked_fleet_block)`.
         """
         best_stop: float | None = None
         head_on_fleet = False
+        parked_fleet_block = False
         ego_pred_v = max(ego_speed, 2.0)
+        ego_obb_now = OBB2D(cx=ego_x, cy=ego_y, yaw=ego_yaw, length=mv.length_m + 0.6, width=mv.width_m + 0.4)
 
         # 1. Dynamic NPC traffic (dyn_cross_w, dyn_rb_bike, dyn_h0_bike, pedestrians, etc.)
         for dyn_obb, vx, vy in dynamic_obs:
@@ -396,19 +434,27 @@ class FleetMotionController:
             should_yield = (goal.priority < other_goal.priority) or (
                 goal.priority == other_goal.priority and vid > other_id
             )
-            # Immediate proximity safety ALWAYS applies regardless of priority
+            # Immediate proximity safety ALWAYS applies regardless of priority — EXCEPT never brake/reverse
+            # for a trailing vehicle strictly behind ego when advancing forward increases separation!
+            rel_x, _ = world_to_ego(ox, oy, ego_x, ego_y, ego_yaw)
             other_obb_now = OBB2D(cx=ox, cy=oy, yaw=oyaw, length=other_mv.length_m + 0.6, width=other_mv.width_m + 0.4)
+            clr_now = obb_distance(ego_obb_now, other_obb_now)
             for ds in (1.0, 2.5, 4.5, 7.0, 10.0):
                 s_q = min(path.total_length, ego_s + ds)
                 ex, ey, _, eh, _, _ = path.sample_at_s(s_q)
                 ego_q = OBB2D(cx=ex, cy=ey, yaw=eh, length=mv.length_m + 0.6, width=mv.width_m + 0.4)
-                if obb_distance(ego_q, other_obb_now) <= 0.45:
+                clr_q = obb_distance(ego_q, other_obb_now)
+                if clr_q <= 0.45:
+                    if rel_x < -0.25 and clr_q >= clr_now - 0.05:
+                        continue
                     if should_yield or ds <= 6.5:
                         stop_d = max(0.0, ds - 0.5 * mv.length_m - 1.8)
                         if best_stop is None or stop_d < best_stop:
                             best_stop = stop_d
                         if abs(angle_diff(oyaw, ego_yaw)) > math.radians(120.0):
                             head_on_fleet = True
+                        if other_goal.force_hold and abs(ospd) < 0.15 and ds <= 8.5:
+                            parked_fleet_block = True
                     break
 
             if should_yield and ospd > 0.3:
@@ -431,7 +477,7 @@ class FleetMotionController:
                             best_stop = stop_d
                         break
 
-        return best_stop, head_on_fleet
+        return best_stop, head_on_fleet, parked_fleet_block
 
     def compute_controls(
         self,
@@ -441,7 +487,7 @@ class FleetMotionController:
         dt: float,
     ) -> dict[str, VehicleControl]:
         """Compute TC/ABS-supervised controls for every vehicle in the fleet."""
-        dt_eff = clamp(dt, 0.01, 0.15)
+        dt_eff = clamp(dt, 0.01, 0.35)
         controls: dict[str, VehicleControl] = {}
 
         for vid, st in states.items():
@@ -503,7 +549,7 @@ class FleetMotionController:
                     lon_out = mv.lon_ctrl.compute(
                         ego_speed=speed,
                         dt=dt_eff,
-                        speed_limit_mps=1.4,
+                        speed_limit_mps=1.2,
                         reverse=True,
                         actual_gear=actual_gear,
                     )
@@ -515,25 +561,52 @@ class FleetMotionController:
                     )
                 continue
 
-            # Smoothly settle to rest before shifting from REVERSE back into DRIVE (keeps |a| <= 5!)
+            # Smoothly settle to rest before shifting from REVERSE back into DRIVE (or after collision bounce!)
             if speed < -0.08 and mv._reverse_recover_timer <= 0.0:
                 lon_out = mv.lon_ctrl.compute(
                     ego_speed=speed,
                     dt=dt_eff,
-                    force_hold=True,
+                    stop_distance=0.0,
+                    force_hold=(abs(speed) <= 0.18),
+                    hold_duration_sec=0.0,
                     actual_gear=actual_gear,
                 )
                 controls[vid] = VehicleControl(
                     throttle=0.0,
-                    brake=lon_out.brake,
+                    brake=min(lon_out.brake, 0.12 if abs(speed) > 0.3 else lon_out.brake),
                     steering=0.0,
-                    gear=GearMode.REVERSE,
+                    gear=GearMode.REVERSE if abs(speed) > 0.15 else GearMode.PARKING,
                 )
                 continue
 
             # 4. Collect obstacles and refresh dynamic road-graph route + narrow-gate offsets when needed
             static_obbs, dynamic_obs = self._collect_static_and_dynamic_obstacles(vid, obs, goal.ignore_obstacle_ids)
-            block_sig = (len(goal.blocked_roads), len(goal.blocked_lanes), len(goal.forbidden_zones))
+            parked_fleet_obbs: list[OBB2D] = []
+            for other_id, other_st in states.items():
+                if other_id == vid:
+                    continue
+                other_mv = self.vehicles.get(other_id)
+                other_goal = goals.get(other_id, VehicleGoal())
+                if other_mv is None or not other_goal.force_hold or abs(float(other_st.speed_mps)) > 0.15:
+                    continue
+                ox, oy = float(other_st.pose.pos_x), float(other_st.pose.pos_y)
+                if math.hypot(ox - goal.goal_xy[0], oy - goal.goal_xy[1]) <= 3.5:
+                    continue
+                parked_fleet_obbs.append(
+                    OBB2D(
+                        cx=ox,
+                        cy=oy,
+                        yaw=metacar_ori_z_to_yaw(float(other_st.pose.ori_z)),
+                        length=other_mv.length_m + 0.8,
+                        width=other_mv.width_m + 0.5,
+                    )
+                )
+
+            block_sig = (
+                len(goal.blocked_roads),
+                len(goal.blocked_lanes),
+                len(goal.forbidden_zones) + 100 * len(parked_fleet_obbs),
+            )
             goal_moved = (
                 mv._last_goal_xy is None
                 or math.hypot(goal.goal_xy[0] - mv._last_goal_xy[0], goal.goal_xy[1] - mv._last_goal_xy[1]) > 1.5
@@ -541,7 +614,7 @@ class FleetMotionController:
             off_path = (
                 mv.active_path is None
                 or len(mv.active_path) < 2
-                or mv.active_path.project(ego_x, ego_y).distance > 6.0
+                or mv.active_path.project(ego_x, ego_y).distance > 5.0
             )
             if (goal_moved or block_sig != mv._last_block_sig or off_path) and mv._replan_cooldown <= 0.0:
                 base_path, road_ids = self.road_graph.plan_route(
@@ -552,11 +625,13 @@ class FleetMotionController:
                     blocked_lanes=goal.blocked_lanes,
                     forbidden_zones=goal.forbidden_zones,
                 )
-                mv.active_path = apply_narrow_gate_offsets(
+                bypass_obbs = list(static_obbs) + parked_fleet_obbs
+                mv.active_path, mv.narrow_gate_ranges = apply_narrow_gate_offsets_with_zones(
                     base_path,
-                    static_obbs=static_obbs,
+                    static_obbs=bypass_obbs,
                     ego_width_m=mv.width_m,
                     hard_borders=self.road_graph.hard_borders,
+                    max_shift_m=3.6 if parked_fleet_obbs else 2.6,
                 )
                 mv.active_road_ids = road_ids
                 mv._last_goal_xy = goal.goal_xy
@@ -566,30 +641,47 @@ class FleetMotionController:
             path = mv.active_path
             assert path is not None
 
-            # 5. Lateral control with lane-border clamping
+            # 5. Lateral control with lane-border clamping + 3-5 Hz discrete-time phase-lag stabilization
             lane_match = None
             if self.static_data.roads:
                 lane_match = match_ego_to_lane(ego_x, ego_y, self.static_data.roads, ego_yaw_rad=ego_yaw)
 
+            if dt_eff > 0.08:
+                # Compensate 3-5 Hz RPC latency: half-step pose prediction + wider lookahead + damped Stanley
+                lead_t = min(0.14, 0.45 * dt_eff)
+                pred_x = ego_x + speed * math.cos(ego_yaw) * lead_t
+                pred_y = ego_y + speed * math.sin(ego_yaw) * lead_t
+                mv.lat_ctrl.lcfg.min_lookahead = max(mv._base_min_lookahead, abs(speed) * dt_eff * 2.6 + 2.8)
+                mv.lat_ctrl.lcfg.k_stanley = mv._base_k_stanley * clamp(0.08 / dt_eff, 0.38, 1.0)
+            else:
+                pred_x, pred_y = ego_x, ego_y
+                mv.lat_ctrl.lcfg.min_lookahead = mv._base_min_lookahead
+                mv.lat_ctrl.lcfg.k_stanley = mv._base_k_stanley
+
             lat_out = mv.lat_ctrl.compute(
-                ego_x=ego_x,
-                ego_y=ego_y,
+                ego_x=pred_x,
+                ego_y=pred_y,
                 ego_yaw_rad=ego_yaw,
                 speed=speed,
                 path=path,
                 dt=dt_eff,
                 lane_match=lane_match,
             )
-            ego_s = lat_out.path_s
+            ego_s = path.project(ego_x, ego_y).s
             rem_path = max(0.0, path.total_length - ego_s)
+
+            # Smooth steering rate limiter at 3-5 Hz when moving fast (prevents bang-bang swerving off road!)
+            steer_cmd = float(lat_out.steering)
+            if dt_eff > 0.08 and abs(speed) > 2.8:
+                max_ds = clamp(1.9 * dt_eff, 0.18, 0.42)
+                steer_cmd = clamp(steer_cmd, mv._prev_steer_cmd - max_ds, mv._prev_steer_cmd + max_ds)
+            mv._prev_steer_cmd = steer_cmd
 
             # 6. Aggregate all safety stop distances (goal, geofence, traffic lights, static/dynamic conflicts)
             stop_candidates: list[float] = []
+            extra_speed_caps: list[float] = []
             if goal.stop_at_goal:
-                # When a standoff stop_radius_m > 2.5 m is requested (e.g. scanning a roadblock at 7 m
-                # or reading a signal at 4 m), brake to rest at standoff distance instead of driving into the object!
                 standoff = max(0.0, goal.stop_radius_m - 1.2) if goal.stop_radius_m > 2.5 else 0.0
-                # Use dist_goal when rem_path collapsed prematurely due to lateral overshoot near a tight turn!
                 eff_goal_d = dist_goal if (rem_path < 1.5 and dist_goal > goal.stop_radius_m) else min(dist_goal, rem_path)
                 stop_candidates.append(max(0.0, eff_goal_d - standoff))
 
@@ -597,7 +689,7 @@ class FleetMotionController:
                 hx, hy = goal.stop_line_hold_point
                 h_proj = path.project(hx, hy)
                 if h_proj.distance < 6.0 and h_proj.s >= ego_s:
-                    stop_candidates.append(max(0.0, h_proj.s - ego_s - 0.5 * mv.length_m - 0.8))
+                    stop_candidates.append(max(0.0, h_proj.s - ego_s - 0.5 * mv.length_m - 1.2))
 
             geo_stop = self._compute_geofence_stop_distance(
                 ego_x, ego_y, ego_yaw, mv.length_m, mv.width_m, path, ego_s, goal.forbidden_zones
@@ -606,36 +698,49 @@ class FleetMotionController:
                 stop_candidates.append(geo_stop)
 
             if goal.obey_traffic_lights and obs is not None and obs.traffic_signals:
-                tl_stop = self._evaluate_traffic_signal_stop(
-                    ego_x, ego_y, ego_yaw, speed, mv.length_m, path, ego_s, obs.traffic_signals
+                tl_stop, tl_cap = self._evaluate_traffic_signal_stop(
+                    ego_x, ego_y, ego_yaw, speed, mv.length_m, path, ego_s, obs.traffic_signals, dt_eff=dt_eff
                 )
                 if tl_stop is not None:
                     stop_candidates.append(tl_stop)
+                if tl_cap is not None:
+                    extra_speed_caps.append(tl_cap)
 
-            # Forward static obstacle collision guard
-            ego_probe = OBB2D(
-                cx=ego_x + 0.9 * math.cos(ego_yaw),
-                cy=ego_y + 0.9 * math.sin(ego_yaw),
-                yaw=ego_yaw,
-                length=mv.length_m,
-                width=mv.width_m,
-            )
+            # Proactive forward static obstacle collision guard along planned path (stopping-distance lookahead!)
             static_block = False
-            for sobb in static_obbs:
-                if math.hypot(sobb.cx - ego_x, sobb.cy - ego_y) > 12.0:
-                    continue
-                if obb_distance(ego_probe, sobb) < 0.30:
-                    static_block = True
-                    stop_candidates.append(0.0)
-                    break
+            nearby_static = [
+                sobb for sobb in static_obbs if math.hypot(sobb.cx - ego_x, sobb.cy - ego_y) <= max(16.0, speed * 3.0 + 10.0)
+            ]
+            if nearby_static:
+                max_probe_ds = max(6.5, (speed * speed) / 3.4 + speed * dt_eff * 1.5 + 3.0)
+                ds = 0.8
+                while ds <= max_probe_ds:
+                    sq = min(path.total_length, ego_s + ds)
+                    px, py, _, ph, _, _ = path.sample_at_s(sq)
+                    probe_obb = OBB2D(cx=px, cy=py, yaw=ph, length=mv.length_m, width=mv.width_m)
+                    clr_thresh = 0.22 if ds <= 2.0 else 0.16
+                    hit = False
+                    for sobb in nearby_static:
+                        if obb_distance(probe_obb, sobb) < clr_thresh:
+                            hit = True
+                            break
+                    if hit:
+                        if ds <= 2.2:
+                            static_block = True
+                            stop_candidates.append(0.0)
+                        else:
+                            stop_candidates.append(max(0.0, ds - 0.5 * mv.length_m - 1.2))
+                        break
+                    ds += 1.25
 
-            dyn_stop, head_on_fleet = self._predict_conflict_stop(
+            dyn_stop, head_on_fleet, parked_fleet_block = self._predict_conflict_stop(
                 vid, mv, ego_x, ego_y, ego_yaw, speed, goal, path, ego_s, states, goals, dynamic_obs
             )
             if dyn_stop is not None:
                 stop_candidates.append(dyn_stop)
+            if parked_fleet_block and abs(speed) < 0.25 and mv._replan_cooldown <= 0.0:
+                mv.active_path = None
 
-            # Map boundary safety guard (prevent >1.0m out-of-bounds zero-out without blocking perimeter corners!)
             boundary_block = False
             if not self.road_graph.is_inside_map(ego_x, ego_y, margin=5.5):
                 x0, x1, y0, y1 = self.road_graph.map_bounds
@@ -648,8 +753,7 @@ class FleetMotionController:
                     stop_candidates.append(0.0)
 
             ang_to_goal = math.atan2(goal.goal_xy[1] - ego_y, goal.goal_xy[0] - ego_x)
-            goal_heading_err = angle_diff(ang_to_goal, ego_yaw)  # +left, -right
-            # If vehicle already passed beside/past a close stop target, brake immediately so reverse-realign engages
+            goal_heading_err = angle_diff(ang_to_goal, ego_yaw)
             passed_close_goal = (
                 goal.stop_at_goal
                 and dist_goal < 9.5
@@ -661,7 +765,7 @@ class FleetMotionController:
 
             stop_dist = min(stop_candidates) if stop_candidates else None
 
-            # Deadlock & lateral-overshoot recovery trigger (static obstacle, head-on, geofence/boundary pin, or overshoot)
+            # Deadlock & physical-stall recovery trigger
             geo_block = geo_stop is not None and geo_stop <= 0.35
             wide_overshoot = (
                 goal.stop_at_goal
@@ -681,21 +785,44 @@ class FleetMotionController:
                 if mv._stall_timer >= (0.6 if (wide_overshoot or boundary_block) else 2.0):
                     mv._stall_timer = 0.0
                     if wide_overshoot or boundary_block:
-                        # Reverse while steering so nose swings straight toward goal_xy!
-                        # In MetaCar (steering > 0 = wheels right), v < 0 + steering > 0 increases CCW yaw (nose swings left).
                         mv._reverse_recover_timer = 3.2
                         mv._reverse_steer = 0.85 if goal_heading_err > 0.0 else -0.85
                     else:
                         mv._reverse_recover_timer = 1.8
-                        mv._reverse_steer = -0.45 if lat_out.steering >= 0.0 else 0.45
+                        mv._reverse_steer = -0.45 if steer_cmd >= 0.0 else 0.45
                     mv.active_path = None
             else:
                 mv._stall_timer = 0.0
 
-            # 7. Speed envelope (scene limit + SpeedZones + curvature) -> TC/ABS LongitudinalController!
+            # General physical-stall detector (e.g. wedged against an unmapped curb/post while commanding drive!)
+            phys_stalled = (
+                abs(speed) < 0.14
+                and mv.lon_ctrl.state != LongitudinalState.HOLD
+                and dist_goal > goal.stop_radius_m + 0.5
+                and (stop_dist is None or stop_dist > 2.2)
+            )
+            if phys_stalled:
+                mv._phys_stall_timer += dt_eff
+                if mv._phys_stall_timer >= 3.0:
+                    mv._phys_stall_timer = 0.0
+                    mv._reverse_recover_timer = 1.5
+                    mv._reverse_steer = -0.55 if steer_cmd >= 0.0 else 0.55
+                    mv.active_path = None
+            else:
+                mv._phys_stall_timer = 0.0
+
+            # 7. Speed envelope (scene limit + SpeedZones + narrow gates + signal approach + curvature)
             eff_speed_limit = self._compute_zone_speed_limit(path, ego_s, goal.speed_limit_mps)
-            # Slow cleanly when threading tight narrow gates (shifted path)
-            max_curv = path.max_abs_curvature_ahead(ego_s, min(ego_s + 18.0, path.total_length))
+            for cap in extra_speed_caps:
+                eff_speed_limit = min(eff_speed_limit, cap)
+            # Slow down smoothly when threading narrow water-barrier gates / slaloms!
+            for g_lo, g_hi in mv.narrow_gate_ranges:
+                if g_lo - 10.0 <= ego_s <= g_hi:
+                    gate_cap = 3.5 if g_lo <= ego_s <= g_hi else 4.8
+                    eff_speed_limit = min(eff_speed_limit, gate_cap)
+                    break
+
+            max_curv = path.max_abs_curvature_ahead(ego_s, min(ego_s + 20.0, path.total_length))
             _, _, _, _, _, slope_rad = path.sample_at_s(ego_s)
 
             lon_out = mv.lon_ctrl.compute(
@@ -705,14 +832,15 @@ class FleetMotionController:
                 max_abs_curvature=max_curv,
                 stop_distance=stop_dist,
                 slope_rad=slope_rad,
-                steering_cmd=lat_out.steering,
+                hold_duration_sec=0.0,
+                steering_cmd=steer_cmd,
                 actual_gear=actual_gear,
             )
 
             vc = VehicleControl(
                 throttle=lon_out.throttle,
                 brake=lon_out.brake,
-                steering=lat_out.steering,
+                steering=steer_cmd,
                 gear=lon_out.gear,
             )
             if vc.throttle > 0.0 and vc.brake > 0.0:

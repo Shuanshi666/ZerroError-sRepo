@@ -102,14 +102,37 @@ class MultiAgentRunner:
                 if obj.position is not None
                 else "hidden"
             )
+            reg_str = ""
+            if obj.uncertainty_region is not None:
+                ur = obj.uncertainty_region
+                c_s = f"({ur.center.x:.1f},{ur.center.y:.1f})" if ur.center else "-"
+                mn_s = f"({ur.minimum.x:.1f},{ur.minimum.y:.1f})" if ur.minimum else "-"
+                mx_s = f"({ur.maximum.x:.1f},{ur.maximum.y:.1f})" if ur.maximum else "-"
+                reg_str = f" ureg={ur.shape}[c={c_s},r={ur.radius_m},min={mn_s},max={mx_s}]"
             logger.info(
-                "  SharedObj id=%s type=%s state=%s lv=%s pos=%s roads=%s",
+                "  SharedObj id=%s type=%s state=%s lv=%s pos=%s size=(%.1fx%.1f) roads=%s%s",
                 obj.object_id,
                 obj.object_type,
                 obj.state,
                 obj.information_level,
                 pos_str,
+                float(obj.length_m or 0.0),
+                float(obj.width_m or 0.0),
                 obj.road_ids,
+                reg_str,
+            )
+        for sobj in (static_data.static_objects or [])[:24]:
+            logger.info(
+                "  StaticObj id=%s cat=%s name=%s pos=(%.1f,%.1f) oz=%.1f size=(%.1fx%.1fx%.1f)",
+                sobj.id,
+                sobj.category,
+                sobj.display_name,
+                float(sobj.position.x),
+                float(sobj.position.y),
+                float(sobj.orientation_degrees.z),
+                float(sobj.length_m),
+                float(sobj.width_m),
+                float(sobj.height_m),
             )
         for vid, obs in observations.items():
             vis_desc = [
@@ -183,7 +206,7 @@ class MultiAgentRunner:
                         logger.warning("Reached max_duration_s=%.1f; stopping.", self.max_duration_s)
                         break
 
-                    dt = max(0.01, min(0.20, now - t_prev)) if ticks > 0 else self.target_dt
+                    dt = max(0.01, min(0.40, now - t_prev)) if ticks > 0 else self.target_dt
                     t_prev = now
 
                     try:

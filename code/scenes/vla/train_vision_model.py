@@ -144,27 +144,31 @@ def apply_camera_augmentations(
 
 
 def _make_hood_background(h: int, w: int, rng: np.random.Generator, avoid_bright_white: bool = False) -> np.ndarray:
-    """Render a realistic vehicle hood/panel background with subtle texture and clutter."""
+    """Render a realistic vehicle hood/panel background with subtle metallic paint, texture and clutter."""
     if avoid_bright_white:
-        base_v = int(rng.integers(45, 155))
+        base_v = int(rng.integers(40, 150))
     else:
-        base_v = int(rng.integers(45, 195))
-    tint = rng.integers(-12, 13, size=3)
-    base_bgr = np.clip(np.array([base_v, base_v, base_v]) + tint, 25, 220).astype(np.uint8)
+        base_v = int(rng.integers(40, 195))
+    # Realistic neutral automotive paints (silver/gray/black/white/charcoal/warm metallic)
+    if rng.random() < 0.25:
+        tint = rng.integers(-16, 17, size=3)
+    else:
+        tint = rng.integers(-10, 11, size=3)
+    base_bgr = np.clip(np.array([base_v, base_v, base_v]) + tint, 22, 222).astype(np.uint8)
     img = np.full((h, w, 3), base_bgr, dtype=np.uint8)
 
-    # Subtle panel gradient
+    # Subtle panel gradient / specular reflection
     yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
-    grad = yy * float(rng.uniform(-18.0, 18.0))
+    grad = yy * float(rng.uniform(-22.0, 22.0))
     img = np.clip(img.astype(np.float32) + grad[:, :, None], 0, 255).astype(np.uint8)
 
     # Optional subtle hood seam / background line clutter near borders
-    if rng.random() < 0.55:
+    if rng.random() < 0.60:
         n_lines = int(rng.integers(1, 4))
         for _ in range(n_lines):
             p1 = (int(rng.integers(0, w)), int(rng.integers(0, h)))
             p2 = (int(rng.integers(0, w)), int(rng.integers(0, h)))
-            line_v = int(np.clip(base_v + int(rng.integers(-35, 35)), 20, 210))
+            line_v = int(np.clip(base_v + int(rng.integers(-38, 38)), 18, 215))
             cv2.line(img, p1, p2, (line_v, line_v, line_v), thickness=int(rng.integers(1, 3)), lineType=cv2.LINE_AA)
 
     return img
@@ -207,18 +211,23 @@ def generate_color_badge_sample(label: str, rng: np.random.Generator) -> np.ndar
         swatch = np.array([[[hue, sat, val]]], dtype=np.uint8)
         bgr_tuple = tuple(int(c) for c in cv2.cvtColor(swatch, cv2.COLOR_HSV2BGR)[0, 0])
 
-        # Badge geometry centered with realistic jitter
-        cx = int(w * float(rng.uniform(0.42, 0.58)))
-        cy = int(h * float(rng.uniform(0.42, 0.58)))
-        bw = int(w * float(rng.uniform(0.32, 0.62)))
-        bh = int(h * float(rng.uniform(0.32, 0.62)))
-
-        shape_kind = str(rng.choice(["rect", "circle", "poly"]))
+        # Badge geometry: cover BOTH distant off-center badges (5..20m) AND close-up tight-fill crops (75..100% fill)!
+        if label != "white" and rng.random() < 0.22:
+            cx, cy = w // 2, h // 2
+            bw = int(w * float(rng.uniform(0.78, 1.04)))
+            bh = int(h * float(rng.uniform(0.78, 1.04)))
+            shape_kind = "rect"
+        else:
+            cx = int(w * float(rng.uniform(0.36, 0.64)))
+            cy = int(h * float(rng.uniform(0.36, 0.64)))
+            bw = int(w * float(rng.uniform(0.24, 0.64)))
+            bh = int(h * float(rng.uniform(0.24, 0.64)))
+            shape_kind = str(rng.choice(["rect", "circle", "poly"]))
         if shape_kind == "rect":
-            x1, y1 = max(2, cx - bw // 2), max(2, cy - bh // 2)
-            x2, y2 = min(w - 2, cx + bw // 2), min(h - 2, cy + bh // 2)
+            x1, y1 = max(0, cx - bw // 2), max(0, cy - bh // 2)
+            x2, y2 = min(w, cx + bw // 2), min(h, cy + bh // 2)
             cv2.rectangle(img, (x1, y1), (x2, y2), bgr_tuple, thickness=-1)
-            if rng.random() < 0.45:
+            if bw < int(w * 0.92) and rng.random() < 0.45:
                 border_c = (40, 40, 40) if label == "white" else (235, 235, 235)
                 cv2.rectangle(img, (x1, y1), (x2, y2), border_c, thickness=2, lineType=cv2.LINE_AA)
         elif shape_kind == "circle":
@@ -619,12 +628,28 @@ def generate_vehicle_type_sample(label: str, rng: np.random.Generator) -> np.nda
     if rng.random() < 0.5:
         img = cv2.flip(img, 1)
 
+    # Simulate occasional oblique 3/4 camera viewpoint foreshortening (~25% of crops)
+    if rng.random() < 0.25:
+        src_pts = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+        squeeze = float(rng.uniform(0.08, 0.16))
+        if rng.random() < 0.5:
+            dst_pts = np.array(
+                [[w * squeeze, h * 0.05], [w - 1, 0], [w - 1, h - 1], [w * squeeze, h * 0.95]],
+                dtype=np.float32,
+            )
+        else:
+            dst_pts = np.array(
+                [[0, 0], [w * (1.0 - squeeze), h * 0.05], [w * (1.0 - squeeze), h * 0.95], [0, h - 1]],
+                dtype=np.float32,
+            )
+        img = cv2.warpPerspective(img, cv2.getPerspectiveTransform(src_pts, dst_pts), (w, h), borderMode=cv2.BORDER_REPLICATE)
+
     return apply_camera_augmentations(
         img,
         rng,
         allow_perspective=True,
-        max_warp_frac=0.06,
-        color_temp_strength=10.0,
+        max_warp_frac=0.07,
+        color_temp_strength=12.0,
     )
 
 
@@ -720,7 +745,7 @@ def train_mlp(
         perm = rng.permutation(n_train)
         for start in range(0, n_train, batch_size):
             idx = perm[start : start + batch_size]
-            xb = x_tr[idx]
+            xb = x_tr[idx] + rng.normal(0.0, 0.025, size=(len(idx), in_dim)).astype(np.float32)
             yb = y_train[idx]
             bsz = float(xb.shape[0])
 
@@ -732,10 +757,11 @@ def train_mlp(
             exp_l = np.exp(logits)
             probs = exp_l / (exp_l.sum(axis=1, keepdims=True) + 1e-12)
 
-            # Cross-entropy gradient
-            dlogits = probs
-            dlogits[np.arange(xb.shape[0]), yb] -= 1.0
-            dlogits /= bsz
+            # Label-smoothed cross-entropy gradient (improves calibration on real simulator crops)
+            smooth = 0.03
+            targets = np.full_like(probs, smooth / float(n_classes))
+            targets[np.arange(xb.shape[0]), yb] += 1.0 - smooth
+            dlogits = (probs - targets) / bsz
 
             dw2 = h1.T @ dlogits + weight_decay * w2
             db2 = dlogits.sum(axis=0)

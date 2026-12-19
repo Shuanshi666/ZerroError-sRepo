@@ -153,7 +153,59 @@ class StaticVehicleTracker:
         return result
 
 
-def compute_building_entrance_goal(
+def _extract_compass_direction(location_phrase: str) -> tuple[float, float] | None:
+    """Parse Chinese compass cues (东/南/西/北) in MetaCar world coords (+X=East, -X=West, +Y=North, -Y=South)."""
+    if not location_phrase:
+        return None
+    # Check specific doorway/entrance directional compounds first, then general directional cues
+    for token, vec in (
+        ("东北", (0.707, 0.707)),
+        ("东南", (0.707, -0.707)),
+        ("西北", (-0.707, 0.707)),
+        ("西南", (-0.707, -0.707)),
+        ("东入口", (1.0, 0.0)),
+        ("西入口", (-1.0, 0.0)),
+        ("北入口", (0.0, 1.0)),
+        ("南入口", (0.0, -1.0)),
+        ("东门", (1.0, 0.0)),
+        ("西门", (-1.0, 0.0)),
+        ("北门", (0.0, 1.0)),
+        ("南门", (0.0, -1.0)),
+        ("东侧", (1.0, 0.0)),
+        ("西侧", (-1.0, 0.0)),
+        ("北侧", (0.0, 1.0)),
+        ("南侧", (0.0, -1.0)),
+    ):
+        if token in location_phrase:
+            return vec
+    return None
+
+
+def _min_distance_to_roads(px: float, py: float, roads: Sequence[Any]) -> float:
+    if not roads:
+        return 0.0
+    best = float("inf")
+    for rd in roads:
+        lanes = getattr(rd, "lanes", None) or []
+        if lanes:
+            for lane in lanes:
+                pts = getattr(lane, "path_points", None) or []
+                for p in pts[:: max(1, len(pts) // 8)]:
+                    d = math.hypot(float(p.x) - px, float(p.y) - py)
+                    if d < best:
+                        best = d
+        else:
+            bp = getattr(rd, "begin_pos", None)
+            ep = getattr(rd, "end_pos", None)
+            if bp is not None and ep is not None:
+                for p in (bp, ep):
+                    d = math.hypot(float(p.x) - px, float(p.y) - py)
+                    if d < best:
+                        best = d
+    return best if math.isfinite(best) else 0.0
+
+
+def compute_building_entrance_candidates(
     building: BuildingInfo,
     ego_x: float,
     ego_y: float,
@@ -161,26 +213,58 @@ def compute_building_entrance_goal(
     regions: Sequence[RegionInfo] = (),
     obstacles: Sequence[ObstacleInfo] = (),
     clearance_m: float = 3.2,
-) -> tuple[float, float]:
-    """Compute a safe, unobstructed stopping point inside the 8m x 8m doorway zone of a building."""
+    location_phrase: str = "",
+    roads: Sequence[Any] = (),
+) -> list[tuple[float, float]]:
+    """Rank all unobstructed doorway stopping points around `building` from most to least likely.
+
+    Incorporates:
+    1. Compass cues in `location_phrase` (e.g. '西入口', '南门', '东门', '北门').
+    2. Long-facade residential unit offsets ('一单元', '二单元') vs narrow gable ends.
+    3. Drivable road proximity (`roads`) and open courtyard clearance.
+    """
     obb = building_to_obb(building)
     hl = 0.5 * obb.length + clearance_m
     hw = 0.5 * obb.width + clearance_m
     c = math.cos(obb.yaw)
     s = math.sin(obb.yaw)
 
-    local_candidates = [(hl, 0.0), (-hl, 0.0), (0.0, hw), (0.0, -hw)]
-    world_candidates = [
-        (obb.cx + lx * c - ly * s, obb.cy + lx * s + ly * c)
-        for lx, ly in local_candidates
+    # (lx, ly, nx_local, ny_local, is_long_facade)
+    is_elongated = max(obb.length, obb.width) / max(min(obb.length, obb.width), 1.0) >= 1.30
+    l_is_long = obb.length >= obb.width
+    local_specs: list[tuple[float, float, float, float, bool]] = [
+        (hl, 0.0, 1.0, 0.0, not l_is_long),
+        (-hl, 0.0, -1.0, 0.0, not l_is_long),
+        (0.0, hw, 0.0, 1.0, l_is_long),
+        (0.0, -hw, 0.0, -1.0, l_is_long),
     ]
+
+    # For wide/long multi-unit residential buildings (e.g. 锦汇华庭B栋一单元), also evaluate unit-offset
+    # doorway positions along the two long facades (1/4 and 3/4 span)!
+    has_unit_cue = any(tok in (location_phrase or "") for tok in ("单元", "1单元", "2单元", "一单元", "二单元", "三单元"))
+    if max(obb.length, obb.width) >= 14.0 or has_unit_cue:
+        if l_is_long and obb.length >= 12.0:
+            off = 0.28 * obb.length
+            for lx_off in (-off, off):
+                local_specs.append((lx_off, hw, 0.0, 1.0, True))
+                local_specs.append((lx_off, -hw, 0.0, -1.0, True))
+        elif (not l_is_long) and obb.width >= 12.0:
+            off = 0.28 * obb.width
+            for ly_off in (-off, off):
+                local_specs.append((hl, ly_off, 1.0, 0.0, True))
+                local_specs.append((-hl, ly_off, -1.0, 0.0, True))
 
     other_obbs = [building_to_obb(b) for b in all_buildings if b.id != building.id]
     restricted_obbs = [region_to_obb(r) for r in regions if r.type == RegionType.RESTRICTED_PARKING]
+    compass_vec = _extract_compass_direction(location_phrase)
 
-    best_pt: tuple[float, float] | None = None
-    best_cost = float("inf")
-    for wx, wy in world_candidates:
+    scored: list[tuple[float, tuple[float, float]]] = []
+    for lx, ly, nlx, nly, is_long_face in local_specs:
+        wx = obb.cx + lx * c - ly * s
+        wy = obb.cy + lx * s + ly * c
+        nwx = nlx * c - nly * s
+        nwy = nlx * s + nly * c
+
         blocked = any(point_in_obb_margin(wx, wy, b_obb, margin=1.6) for b_obb in other_obbs)
         if not blocked:
             blocked = any(point_in_obb_margin(wx, wy, r_obb, margin=0.6) for r_obb in restricted_obbs)
@@ -191,21 +275,63 @@ def compute_building_entrance_goal(
                 if math.hypot(float(obs.pos_x) - wx, float(obs.pos_y) - wy) < 2.6:
                     blocked = True
                     break
-        # Check open corridor 3 m further out so we prefer the true roadway side of the building
-        out_dx = wx - obb.cx
-        out_dy = wy - obb.cy
-        out_norm = max(1e-3, math.hypot(out_dx, out_dy))
-        probe_x = wx + 3.2 * (out_dx / out_norm)
-        probe_y = wy + 3.2 * (out_dy / out_norm)
+
+        probe_x = wx + 3.5 * nwx
+        probe_y = wy + 3.5 * nwy
         corridor_tight = any(point_in_obb_margin(probe_x, probe_y, b_obb, margin=1.2) for b_obb in other_obbs)
 
-        dist = math.hypot(wx - ego_x, wy - ego_y)
-        cost = dist + (1000.0 if blocked else 0.0) + (40.0 if corridor_tight else 0.0)
-        if cost < best_cost:
-            best_cost = cost
-            best_pt = (wx, wy)
+        dist_ego = math.hypot(wx - ego_x, wy - ego_y)
+        cost = dist_ego + (1000.0 if blocked else 0.0) + (40.0 if corridor_tight else 0.0)
 
-    return best_pt if best_pt is not None else (obb.cx, obb.cy)
+        # 1. Explicit compass direction cue strongly dominates (e.g. '147培训基地西入口')
+        if compass_vec is not None:
+            dot = nwx * compass_vec[0] + nwy * compass_vec[1]
+            cost -= 85.0 * dot
+        else:
+            # 2. Without compass cue on elongated residential blocks, entrances sit on long facades,
+            #    NOT narrow windowless gable ends!
+            if is_elongated and not is_long_face:
+                cost += 28.0 if has_unit_cue else 14.0
+
+        # 3. Roadway proximity preference (entrances face roads / open plazas)
+        if roads:
+            road_d = _min_distance_to_roads(wx, wy, roads)
+            cost += 1.4 * min(road_d, 35.0)
+
+        scored.append((cost, (wx, wy)))
+
+    scored.sort(key=lambda item: item[0])
+    unique: list[tuple[float, float]] = []
+    for _, pt in scored:
+        if all(math.hypot(pt[0] - u[0], pt[1] - u[1]) >= 3.2 for u in unique):
+            unique.append(pt)
+    return unique if unique else [(obb.cx, obb.cy)]
+
+
+def compute_building_entrance_goal(
+    building: BuildingInfo,
+    ego_x: float,
+    ego_y: float,
+    all_buildings: Sequence[BuildingInfo] = (),
+    regions: Sequence[RegionInfo] = (),
+    obstacles: Sequence[ObstacleInfo] = (),
+    clearance_m: float = 3.2,
+    location_phrase: str = "",
+    roads: Sequence[Any] = (),
+) -> tuple[float, float]:
+    """Compute the top-ranked unobstructed stopping point inside the 8m x 8m doorway zone of a building."""
+    cands = compute_building_entrance_candidates(
+        building=building,
+        ego_x=ego_x,
+        ego_y=ego_y,
+        all_buildings=all_buildings,
+        regions=regions,
+        obstacles=obstacles,
+        clearance_m=clearance_m,
+        location_phrase=location_phrase,
+        roads=roads,
+    )
+    return cands[0]
 
 
 def find_nearest_empty_vla_slot(
@@ -401,14 +527,88 @@ def plan_vla_grid_path(
                     return False
             return True
 
-        # Straight-line shortcut if completely clear and aligned (or short)
+        def _prepend_tangent_arc(pts_in: list[tuple[float, float]]) -> list[tuple[float, float]]:
+            """Replace sharp initial heading kink with a smooth cubic-Hermite departure curve tangent to ego_yaw.
+
+            Eliminates full-lock ±1.000 launch steering & tire-scrub stall when goal lies 30..150 deg off nose!
+            """
+            if ego_yaw is None or len(pts_in) < 2:
+                return pts_in
+            p0 = pts_in[0]
+            # Locate a join point 6..12 m along the polyline
+            cum = 0.0
+            join_idx = 1
+            join_pt = pts_in[1]
+            join_tan = math.atan2(pts_in[1][1] - p0[1], pts_in[1][0] - p0[0])
+            init_err = abs(angle_diff(join_tan, ego_yaw))
+            if init_err <= math.radians(18.0):
+                return pts_in
+
+            total_d = sum(
+                math.hypot(pts_in[i + 1][0] - pts_in[i][0], pts_in[i + 1][1] - pts_in[i][1])
+                for i in range(len(pts_in) - 1)
+            )
+            if total_d < 4.5:
+                return pts_in
+
+            for lead_dist in (min(13.5, 0.48 * total_d), min(9.0, 0.40 * total_d), min(5.5, 0.30 * total_d)):
+                if lead_dist < 3.5:
+                    continue
+                cum = 0.0
+                for idx in range(len(pts_in) - 1):
+                    seg = math.hypot(pts_in[idx + 1][0] - pts_in[idx][0], pts_in[idx + 1][1] - pts_in[idx][1])
+                    if cum + seg >= lead_dist or idx == len(pts_in) - 2:
+                        u = (lead_dist - cum) / max(seg, 1e-6)
+                        u = max(0.0, min(1.0, u))
+                        join_pt = (
+                            pts_in[idx][0] + u * (pts_in[idx + 1][0] - pts_in[idx][0]),
+                            pts_in[idx][1] + u * (pts_in[idx + 1][1] - pts_in[idx][1]),
+                        )
+                        join_tan = math.atan2(pts_in[idx + 1][1] - pts_in[idx][1], pts_in[idx + 1][0] - pts_in[idx][0])
+                        join_idx = idx + 1
+                        break
+                    cum += seg
+
+                chord = math.hypot(join_pt[0] - p0[0], join_pt[1] - p0[1])
+                if chord < 2.5:
+                    continue
+                m_scale = 0.85 * chord
+                m0x, m0y = m_scale * math.cos(ego_yaw), m_scale * math.sin(ego_yaw)
+                m1x, m1y = m_scale * math.cos(join_tan), m_scale * math.sin(join_tan)
+
+                arc_pts: list[tuple[float, float]] = [p0]
+                clear = True
+                n_steps = max(8, int(math.ceil(chord / 0.9)))
+                for k in range(1, n_steps + 1):
+                    t = k / n_steps
+                    t2 = t * t
+                    t3 = t2 * t
+                    h00 = 2 * t3 - 3 * t2 + 1
+                    h10 = t3 - 2 * t2 + t
+                    h01 = -2 * t3 + 3 * t2
+                    h11 = t3 - t2
+                    ax = h00 * p0[0] + h10 * m0x + h01 * join_pt[0] + h11 * m1x
+                    ay = h00 * p0[1] + h10 * m0y + h01 * join_pt[1] + h11 * m1y
+                    if k < n_steps and _is_point_blocked(ax, ay):
+                        clear = False
+                        break
+                    arc_pts.append((ax, ay))
+                if clear:
+                    tail = [p for p in pts_in[join_idx:] if math.hypot(p[0] - join_pt[0], p[1] - join_pt[1]) > 0.4]
+                    return arc_pts + tail
+            return pts_in
+
+        # Straight-line shortcut if completely clear (curved smoothly from ego_yaw if bearing > 18 deg!)
         seg_dist = math.hypot(gx - sx, gy - sy)
-        heading_ok = True
-        if ego_yaw is not None and seg_dist > 4.0:
+        if _segment_clear(start_xy, goal_xy):
+            if ego_yaw is None or seg_dist <= 4.0:
+                return True, [start_xy, goal_xy]
             ang_to_goal = math.atan2(gy - sy, gx - sx)
-            heading_ok = abs(angle_diff(ang_to_goal, ego_yaw)) < math.radians(75.0)
-        if heading_ok and _segment_clear(start_xy, goal_xy):
-            return True, [start_xy, goal_xy]
+            if abs(angle_diff(ang_to_goal, ego_yaw)) < math.radians(18.0):
+                return True, [start_xy, goal_xy]
+            curved = _prepend_tangent_arc([start_xy, goal_xy])
+            if len(curved) > 2:
+                return True, curved
 
         xs = [sx, gx] + [obb.cx for obb, _ in static_obbs]
         ys = [sy, gy] + [obb.cy for obb, _ in static_obbs]
@@ -551,6 +751,7 @@ def plan_vla_grid_path(
             pruned.append(raw_pts[furthest])
             anchor = furthest
 
+        pruned = _prepend_tangent_arc(pruned)
         return found, pruned
 
     # Progressive clearance fallback: never blindly cut through buildings!

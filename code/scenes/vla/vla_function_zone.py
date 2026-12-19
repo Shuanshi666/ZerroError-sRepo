@@ -47,7 +47,6 @@ from core import (  # noqa: E402
     BaseSceneController,
     CoreConfig,
     LateralController,
-    LongitudinalController,
     OBB2D,
     ReferencePath,
     SingleVehicleRunner,
@@ -58,6 +57,7 @@ from core import (  # noqa: E402
     obb_intersects,
     project_obstacles,
 )
+from robust_longitudinal import RobustLongitudinalController  # noqa: E402
 from scenes.vla.vla_camera_projection import (  # noqa: E402
     CropCollector,
     extract_badge_subcrops,
@@ -128,7 +128,7 @@ class VLAFunctionZoneController(BaseSceneController):
     ) -> None:
         super().__init__(config or _build_fz_config())
         self.lat_ctrl = LateralController(self.config.vehicle, self.config.lateral)
-        self.lon_ctrl = LongitudinalController(self.config.vehicle, self.config.longitudinal)
+        self.lon_ctrl = RobustLongitudinalController(self.config.vehicle, self.config.longitudinal)
         self.ocr = ocr or SignboardOCR(min_score=0.38, enhance_contrast=True)
         self.vision_clf = vision_clf or LightweightVisionClassifier()
         self.rule_stabilizer = OCRStabilizer(window_size=6, min_votes=2, fuzzy_threshold=0.84)
@@ -185,6 +185,9 @@ class VLAFunctionZoneController(BaseSceneController):
         self._nav_path = None
         self._visited_targets = set()
         self._submitted_output = None
+
+        if isinstance(self.ocr, SignboardOCR):
+            self.ocr.warm_up()
 
         if self._rule_override:
             self.rules = parse_function_zone_rules(self._rule_override)
