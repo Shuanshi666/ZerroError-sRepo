@@ -59,6 +59,7 @@ from scenes.vla.vla_parking_violation import (
     _check_pavement_cues,
     _detect_visual_front_obstacle,
     _extract_sticker_detections,
+    _find_candidate_vehicle_patches,
     _pixel_to_world_ray,
     _project_pixel_to_world_plane,
     _resolve_all_camera_poses,
@@ -355,6 +356,61 @@ class TestVLACameraGeometryAndTriangulation(unittest.TestCase):
 
 
 class TestVLATask2PureVision(unittest.TestCase):
+    def test_last_ocr_batch_before_submit(self) -> None:
+        from unittest.mock import Mock
+        ctrl = VLAParkingViolationController(async_ocr=False)
+        region = RegionInfo(id="r1", type=RegionType.RESTRICTED_PARKING, posX=20., posY=0., posZ=0.,
+                            oriX=0., oriY=0., oriZ=0., length=30., width=6.)
+        ctrl.on_start(SceneStaticData(route=[], roads=[], sub_scenes=[],
+                      vla_extension=VLAExtension(BuildingInfos=[], Regions=[region])))
+        worker = Mock(is_busy=True)
+        worker.poll.return_value = []
+        ctrl._ocr_worker = worker
+        ctrl._request_submission()
+        msg = _make_msg(0., 0., 0., 0., GearMode.PARKING, [])
+        self.assertIsNone(ctrl.step(msg, [], 0.1)[1])
+        worker.is_busy = False
+        worker.poll.side_effect = [[("vision", [dict(code="A-19", score=0.95, origin=(15., 0., 1.9),
+            direction=(1., 0., 0.), single_xy=(20., 0.), ground_corners=[], has_res_pav=True,
+            has_white_line=False, snap_t=0.1)])], []]
+        _, result = ctrl.step(msg, [], 0.1)
+        self.assertEqual(result.parking_result.violating_sticker_ids, ["A-19"])
+
+    def test_stationary_logged_pose_reverses_without_faking_coverage(self) -> None:
+        ctrl = VLAParkingViolationController(ocr=_SimulatedBoxOCR({}), async_ocr=False)
+        ctrl.on_start(SceneStaticData(route=[], roads=[], sub_scenes=[],
+                      vla_extension=VLAExtension(BuildingInfos=[], Regions=[])))
+        x, y, yaw = 32.319, 3.844, -math.radians(191.24)
+        msg = _make_msg(x, y, yaw, 0., GearMode.PARKING, [], brake=1.)
+        ctrl._elapsed = 65.
+        ctrl._coverage_wps = [(26.2, 4.95), (15.93, 4.95)]
+        ctrl._add_virtual_obstacle(30.69, 1.85, length_m=4.2, width_m=2.2, tag="veh_B-04")
+        self.assertTrue(ctrl._select_next_waypoint(x, y, yaw, msg))
+        saw_reverse = False
+        for _ in range(325):
+            vc, out = ctrl.step(msg, [], 1/15)
+            self.assertIsNone(out)
+            saw_reverse |= vc.gear == GearMode.REVERSE
+            if ctrl._active_cov_idx == 1:
+                break
+        self.assertTrue(saw_reverse)
+        self.assertEqual(ctrl._active_cov_idx, 1)
+        self.assertFalse(ctrl._visited_coverage)
+        self.assertEqual(len(ctrl._virtual_obstacles), 1)
+        ctrl._update_coverage_progress(15.93, 4.95, [])
+        self.assertTrue(ctrl._select_next_waypoint(x, y, yaw, msg))
+        self.assertEqual(ctrl._active_cov_idx, 0)
+
+    def test_every_camera_scanned_even_with_fixed_ranking(self) -> None:
+        ctrl = VLAParkingViolationController(ocr=_SimulatedBoxOCR({}), async_ocr=False)
+        cams = _make_metacar_4cams()
+        frames = [CameraFrame(id=c.id, frame=np.zeros((480, 640, 3), np.uint8)) for c in cams]
+        poses = _resolve_all_camera_poses(cams, frames, 0., 0., 0., 0.)
+        msg = _make_msg(0., 0., 0., 0., GearMode.DRIVE, [], cams=cams)
+        for _ in range(3):
+            ctrl._inspect_visible_targets(0., 0., 0., 0., msg, frames, poses)
+        self.assertEqual(set(ctrl._camera_last_scan), {"0", "1", "2", "3"})
+
     def test_scrub_limited_launch_both_logged_maps(self) -> None:
         for span, cy in ((30., 21.90), (40., 26.10)):
             with self.subTest(span=span):
@@ -733,6 +789,19 @@ class TestVisualObstacleAvoidanceAndReverseEscape(unittest.TestCase):
 
 
 class TestRealRapidOCRStickerDetection(unittest.TestCase):
+    def test_small_white_door_id_on_yellow_grid(self) -> None:
+        img = np.full((480, 640, 3), 90, dtype=np.uint8)
+        for x in range(-220, 640, 17):
+            cv2.line(img, (x, 400), (x+220, 210), (0, 230, 240), 5)
+        cv2.rectangle(img, (200, 232), (357, 310), (18, 15, 195), -1)
+        cv2.putText(img, "B-04", (253, 282), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.50, (255, 255, 255), 1, cv2.LINE_AA)
+        roi = _find_candidate_vehicle_patches(img, max_patches=1)[0]
+        self.assertLess(roi[2] - roi[0], 140)
+        detections = _extract_sticker_detections(img, SignboardOCR(min_score=0.35), roi=roi,
+                                                 min_height=200, pad_px=12)
+        self.assertIn("B-04", [d.code for d in detections])
+
     def test_real_rapidocr_pure_vision_sticker_boxes_and_signboard_rejection(self) -> None:
         ocr = SignboardOCR(min_score=0.35, enhance_contrast=False)
         img = np.full((480, 640, 3), 110, dtype=np.uint8)

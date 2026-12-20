@@ -712,6 +712,8 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         self._rt_actual_brake: float | None = None
         self._rt_speed_limit_cap: float | None = None
         self._junction_pitch = 0.0
+        self._hill_exit = False
+        self._hill_exit_distance = 0.0
         self._lat_ref: LateralController | None = None
 
         # Continuous-scene longitudinal reliability state
@@ -726,6 +728,8 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
 
     def reset(self) -> None:
         super().reset()
+        self._hill_exit = False
+        self._hill_exit_distance = 0.0
         self._confirmed_2nd_gear_low_v = False
         self._low_v_2nd_confirm_time = 0.0
         self._rl_stm_stage = 0
@@ -814,6 +818,18 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         # while the vehicle is still on the approach ramp.
         if self._junction_pitch > math.radians(8) and slope_rad >= -0.02:
             slope_rad = max(slope_rad, self._junction_pitch)
+        if self._hill_exit:
+            self._hill_exit_distance += max(ego_speed, 0.0) * dt_eff
+            # A surge at steady climbing throttle is also evidence of the
+            # crest. Release the inferred grade before the gearbox shifts.
+            crest = ego_speed > 4.25 and self._inst_accel > 1.9 and slope_rad < math.radians(11.5)
+            if (reverse or crest or ego_speed >= 4.65 or self._hill_exit_distance >= 16.0
+                    or slope_rad < -0.05 or self._in_high_gear):
+                self._hill_exit = False
+            elif self._high_torque_1st_gear and (ego_speed < 4.25 or slope_rad < 0.04):
+                # The incoming route can be flat even with the car still on
+                # the hill. Never let a noisy pitch drop the climbing torque.
+                slope_rad = max(slope_rad, math.radians(15))
         eff_steer = steering_cmd
         if eff_steer == 0.0 and not reverse and self._lat_ref is not None:
             eff_steer = float(getattr(self._lat_ref, "_prev_steering", 0.0))
@@ -873,6 +889,14 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         else:
             self._low_v_2nd_confirm_time = max(0.0, self._low_v_2nd_confirm_time - 2.0 * dt_eff)
 
+        # A rolling crest can look like a rev limiter for two frames while
+        # already in second. Use the longer, two-stage gear verification
+        # after crossing the upshift speed on this handoff only.
+        if self._hill_exit_distance > 0.0 and ego_speed >= 4.90 and slope_rad < 0.04:
+            self._ever_in_high_gear = True
+            self._hill_exit_distance = 0.0
+            self._rl_cooldown = 1.0
+
         out = super().compute(
             ego_speed=ego_speed,
             dt=dt,
@@ -908,6 +932,8 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
             and not force_hold
             and want_drive
             and slope_rad > math.radians(11.5)
+            and (lead_distance is None or lead_distance > 4.5)
+            and (stop_distance is None or stop_distance > 2.5)
             and out.gear == GearMode.DRIVE
             and eff_gear in (None, GearMode.DRIVE)
             and out.brake <= 0.0
@@ -3031,6 +3057,9 @@ def _transfer_plant_and_calibration(
     if is_restart:
         return "plant_id_only_restart"
     if parked_handoff:
+        if (isinstance(old_ctrl, SlopeParkingController) and isinstance(new_ctrl, TJunctionController)
+                and isinstance(new_lon, _TelemetryAwareRobustLon)):
+            new_lon._hill_exit = True
         return "parked_relaunch_reset"
     return "full_TC_ABS_STM_transferred"
 

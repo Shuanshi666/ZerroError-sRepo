@@ -150,7 +150,8 @@ def extract_yellow_border_segments(roads: Sequence[RoadInfo]) -> list[np.ndarray
 class DynamicRoadGraph:
     """Directed road/lane graph built from `static_data.roads` with 2D spatial grid & A* routing."""
 
-    def __init__(self, roads: Sequence[RoadInfo], cell_size_m: float = 40.0) -> None:
+    def __init__(self, roads: Sequence[RoadInfo], cell_size_m: float = 40.0, *, prefer_local_links: bool = False) -> None:
+        self.prefer_local_links = prefer_local_links
         self.roads: list[RoadInfo] = list(roads)
         self.road_by_id: dict[str, RoadInfo] = {str(r.id): r for r in self.roads}
         self.nodes: dict[str, LaneNode] = {}
@@ -697,7 +698,10 @@ class DynamicRoadGraph:
                         hdg_pen = 18.0 + 6.0 * d_ang
                     else:
                         hdg_pen = 2.0 * d_ang
-                scored.append((proj.distance + hdg_pen, key, proj.s))
+                # A distant parallel road is not a shortcut. Prefer a local
+                # connection, even if it requires turning around at the start.
+                jump_pen = 4.0 * max(0.0, proj.distance - 6.0) if self.prefer_local_links else 0.0
+                scored.append((proj.distance + hdg_pen + jump_pen, key, proj.s))
 
         if len(self.nodes) <= 48:
             _eval_keys(self.nodes.keys())
@@ -922,6 +926,11 @@ class DynamicRoadGraph:
                     g_score[nxt] = ng
                     came_from[nxt] = cur
                     h = math.hypot(goal_xy[0] - nnode.end_xy[0], goal_xy[1] - nnode.end_xy[1])
+                    # A terminal lane can end far beyond the actual goal.
+                    # Include its prefix cost before pruning the A* queue.
+                    if self.prefer_local_links and nxt in goal_set:
+                        extra, prefix = goal_set[nxt]
+                        h = min(h, prefix + extra - nnode.length_m)
                     heapq.heappush(open_heap, (ng + h, ng, nxt))
 
         if best_goal_key is None:

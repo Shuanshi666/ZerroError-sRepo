@@ -162,7 +162,9 @@ class FleetMotionController:
         default_speed_mps: float = 5.3,
         speed_zones: Sequence[SpeedZone] = (),
         non_collidable_object_ids: set[str] | None = None,
+        warehouse_traffic: bool = False,
     ) -> None:
+        self.warehouse_traffic = warehouse_traffic
         self.static_data = static_data
         self.road_graph = road_graph
         self.speed_zones: list[SpeedZone] = list(speed_zones)
@@ -386,11 +388,16 @@ class FleetMotionController:
         ego_yaw: float,
         all_states: Mapping[str, ScenarioVehicleState],
         static_obbs: Sequence[OBB2D],
+        forbidden_zones: Sequence[OBB2D] = (),
     ) -> bool:
         """Return True if reversing would immediately back into another fleet car or static obstacle."""
         bx = ego_x - 1.35 * math.cos(ego_yaw)
         by = ego_y - 1.35 * math.sin(ego_yaw)
         rear_probe = OBB2D(cx=bx, cy=by, yaw=ego_yaw, length=mv.length_m + 0.8, width=mv.width_m + 0.4)
+        # A long closure can reach the rear bumper even if its centre is
+        # far beyond the nearby-object filter or off to the side.
+        if any(obb_distance(rear_probe, zone) <= 0.25 for zone in forbidden_zones):
+            return True
         for other_id, other_st in all_states.items():
             if other_id == vid:
                 continue
@@ -690,7 +697,13 @@ class FleetMotionController:
                     if mv._reverse_start_xy is not None
                     else 0.0
                 )
-                if rev_dist >= 2.8 or self._rear_is_blocked(vid, mv, ego_x, ego_y, ego_yaw, states, static_obbs):
+                rear_obstacles = static_obbs
+                if self.warehouse_traffic:
+                    rear_obstacles = static_obbs + [o for o, _, _ in dynamic_obs]
+                if rev_dist >= 2.8 or self._rear_is_blocked(
+                    vid, mv, ego_x, ego_y, ego_yaw, states, rear_obstacles,
+                    goal.forbidden_zones if self.warehouse_traffic else (),
+                ):
                     mv._reverse_recover_timer = 0.0
                     mv._reverse_start_xy = None
                 else:
@@ -721,8 +734,15 @@ class FleetMotionController:
                             actual_throttle=actual_throttle,
                             actual_brake=actual_brake,
                         )
+                        reverse_th = lon_out.throttle
+                        if self.warehouse_traffic and mv.lon_ctrl._high_torque_1st_gear:
+                            # Repeated attempts against a curb must not wind
+                            # up a large reverse command before breakaway.
+                            reverse_th = min(reverse_th, 0.022 if rev_dist < 0.25 else 0.035)
+                            if speed < -1.4:
+                                reverse_th = 0.0
                         controls[vid] = VehicleControl(
-                            throttle=lon_out.throttle,
+                            throttle=reverse_th,
                             brake=lon_out.brake,
                             steering=(
                                 0.0 if mv.stuck_duration_s > 6.0 and rev_dist < 0.45
@@ -1117,6 +1137,17 @@ class FleetMotionController:
 
             # Proactive sharp-turn heading-change speed ramp (prevents wide-out off-road at 90° intersections!)
             _, _, _, h0_path, _, _ = path.sample_at_s(ego_s)
+            if self.warehouse_traffic:
+                # The loaded fleet can take over 40 m to slow for a 90° turn.
+                # Limit the approach even before the short curvature preview.
+                eff_speed_limit = min(eff_speed_limit, 8.5)
+                for ahead in (6.0, 12.0, 18.0, 25.0, 32.0, 40.0, 50.0):
+                    if ahead > rem_path + 5.0:
+                        break
+                    heading = path.sample_at_s(min(path.total_length, ego_s + ahead))[3]
+                    if abs(angle_diff(heading, h0_path)) > math.radians(42.0):
+                        eff_speed_limit = min(eff_speed_limit, math.sqrt(2.8**2 + 1.5 * max(0., ahead - 8.0)))
+                        break
             for ds_turn in (5.0, 10.0, 16.0, 22.0):
                 sq_t = min(path.total_length, ego_s + ds_turn)
                 if sq_t <= ego_s + 2.0:
@@ -1156,6 +1187,22 @@ class FleetMotionController:
                 steering=steer_cmd,
                 gear=lon_out.gear,
             )
+            if (self.warehouse_traffic and phys_stalled and mv._phys_stall_timer > 0.8
+                    and mv.lon_ctrl._high_torque_1st_gear and abs(speed) < 0.08
+                    and actual_gear == vc.gear == GearMode.DRIVE
+                    and vc.brake == 0.0 and (actual_brake or 0.0) < 0.01
+                    and 0.006 <= vc.throttle < 0.018 and not lon_out.tc_active
+                    and mv.lon_ctrl._inst_accel < 0.35 and mv.lon_ctrl._estimated_accel < 0.35
+                    and eff_speed_limit > 1.0 and (stop_dist is None or stop_dist > 5.0)
+                    and dyn_stop is None and not nearby_static and not goal.stop_line_hold_point
+                    and not self._rear_is_blocked(vid, mv, ego_x, ego_y, ego_yaw, states, static_obbs)):
+                # At 15 Hz the normal 0.0095 launch limit can leave a
+                # stationary vehicle cycling DRIVE/REVERSE indefinitely.
+                vc.steering = clamp(vc.steering, -0.08, 0.08)
+                vc.throttle = max(vc.throttle, min(0.018, 0.009 + 0.007 * (mv._phys_stall_timer - 0.8)))
+                mv.lon_ctrl._prev_throttle = vc.throttle
+                if mv.lon_ctrl._recent_throttles:
+                    mv.lon_ctrl._recent_throttles[-1] = vc.throttle
             if vc.throttle > 0.0 and vc.brake > 0.0:
                 vc.throttle = 0.0
             controls[vid] = vc

@@ -29,6 +29,8 @@ import re
 import sys
 from typing import Any, Mapping, Sequence
 
+import numpy as np
+
 _CODE_DIR = Path(__file__).resolve().parents[2]
 if str(_CODE_DIR) not in sys.path:
     sys.path.insert(0, str(_CODE_DIR))
@@ -254,6 +256,11 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         self._veh_last_move_xy: dict[str, tuple[float, float]] = {}
         self._veh_stationary_s: dict[str, float] = {}
         self._last_active_signal_id: str | None = None
+        self._signal_owner: str | None = None
+        self._signal_best_dist = math.inf
+        self._signal_progress_at = 0.0
+        self._signal_retry_after: dict[str, float] = {}
+        self._route_cache: dict[tuple, tuple[float, tuple[float, float], float, float]] = {}
         self._rb_coverage_reset_done: bool = False
         self._search_waypoints: dict[str, list[tuple[float, float]]] = {}
         self._search_cursor: dict[tuple[str, str], int] = {}
@@ -791,13 +798,14 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             if self._closed_road_zones and self.road_graph._node_hits_forbidden(node, self._closed_road_zones):
                 continue
             pts = node.points
-            n_pts = len(pts)
             # Sample every ~14 m along all lanes so no road segment or parking spur goes uncovered!
             n_samples = max(1, int(math.ceil(node.length_m / 14.0)))
             for k in range(n_samples):
                 frac = (k + 0.5) / n_samples
-                idx = min(n_pts - 1, int(frac * (n_pts - 1)))
-                px, py = float(pts[idx, 0]), float(pts[idx, 1])
+                # Some long lanes only provide their two endpoints.
+                s = frac * node.length_m
+                px = float(np.interp(s, node.cum_s, pts[:, 0]))
+                py = float(np.interp(s, node.cum_s, pts[:, 1]))
                 if self._roundabout_xy is not None:
                     if math.hypot(px - self._roundabout_xy[0], py - self._roundabout_xy[1]) <= rb_pad:
                         continue
@@ -832,7 +840,10 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
     ) -> None:
         self.static_data = static_data
         self.task_def = task_def
-        self.road_graph = DynamicRoadGraph(static_data.roads)
+        self.road_graph = DynamicRoadGraph(static_data.roads, prefer_local_links=True)
+        self._route_cache.clear()
+        self._signal_owner = None
+        self._signal_retry_after.clear()
 
         non_collidable: set[str] = set()
         speed_zones: list[SpeedZone] = []
@@ -919,6 +930,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             default_speed_mps=self.cruise_speed_mps,
             speed_zones=speed_zones,
             non_collidable_object_ids=non_collidable,
+            warehouse_traffic=len(static_data.roads or []) > 30,
         )
 
         self.transporter_ids = []
@@ -1263,6 +1275,87 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         self._rb_exit_xy[vid] = exit_xy
         return entry_xy, exit_xy
 
+    def _route_cost(
+        self, vid: str, start: tuple[float, float], yaw: float, goal: tuple[float, float],
+        blocked: set[str], forbidden: Sequence[OBB2D], now: float, tolerance: float = 2.8,
+    ) -> float:
+        """Travel cost in equivalent metres, including turn and incomplete-route penalties."""
+        assert self.road_graph is not None
+        direct = math.dist(start, goal)
+        if direct <= tolerance:
+            return direct
+        key = (vid, goal, frozenset(blocked), frozenset(self._blocked_lanes),
+               tuple((z.cx, z.cy, z.yaw, z.length, z.width) for z in forbidden), tolerance)
+        cached = self._route_cache.get(key)
+        if cached is not None:
+            when, origin, heading, cost = cached
+            if (now - when < 4.0 and math.dist(start, origin) < 20.0
+                    and math.cos(yaw - heading) > 0.65):
+                return max(direct, cost + direct - math.dist(origin, goal))
+        path, roads = self.road_graph.plan_route(
+            start, goal, start_yaw=yaw, blocked_roads=blocked, blocked_lanes=self._blocked_lanes,
+            forbidden_zones=forbidden, spacing=1.0,
+        )
+        cost = max(path.total_length, direct)
+        if len(path) >= 2:
+            residual = math.dist(path.points[-1, :2], goal)
+            if residual > tolerance or (not roads and self.road_graph.nodes):
+                cost += 1000.0 + residual
+            cost += 10.0 * (1.0 - math.cos(float(path.headings[0]) - yaw))
+            cost += 4.0 * float(np.abs(np.diff(np.unwrap(path.headings))).sum())
+            if any(_point_in_obb(x, y, z) for z in forbidden for x, y in path.points[::3, :2]):
+                cost += 1000.0
+        else:
+            cost += 1000.0
+        if len(self._route_cache) >= 256:
+            self._route_cache = {k: v for k, v in self._route_cache.items() if now - v[0] < 4.0}
+        self._route_cache[key] = now, start, yaw, cost
+        return cost
+
+    def _pick_signal_vehicle(
+        self, states: Mapping[str, ScenarioVehicleState], xy: tuple[float, float],
+        blocked: set[str], forbidden: Sequence[OBB2D], now: float, large_map: bool,
+    ) -> str | None:
+        eligible = [v for v in self.signal_car_ids if v in states]
+        if large_map and not self._roadblock_scanned:
+            eligible.extend(t for t in self.transporter_ids
+                            if t in states and self._rb_stage.get(t) == RoundaboutStage.WAIT_PREREQ)
+        if not eligible:
+            return None
+        positions = {v: (float(states[v].pose.pos_x), float(states[v].pose.pos_y)) for v in eligible}
+        owner = self._signal_owner
+        if owner in positions:
+            distance = math.dist(positions[owner], xy)
+            if distance <= 3.0 or distance < self._signal_best_dist - 1.5:
+                self._signal_best_dist, self._signal_progress_at = distance, now
+            elif self._vehicle_stuck_s(owner) >= 9.0 or now - self._signal_progress_at > 24.0:
+                # Also catch cycling in and out of reverse with no net gain.
+                self._signal_retry_after[owner] = now + 30.0
+
+        def score(vid: str) -> float:
+            pos = positions[vid]
+            d = math.dist(pos, xy)
+            if d <= 3.0:
+                return d
+            yaw = metacar_ori_z_to_yaw(float(states[vid].pose.ori_z))
+            cost = self._route_cost(vid, pos, yaw, xy, blocked, forbidden, now) if large_map else d
+            if self._vehicle_stuck_s(vid) >= 9.0 or self._signal_retry_after.get(vid, 0.0) > now:
+                cost += 2000.0
+            if vid in self.transporter_ids:
+                cost += 12.0
+            if vid == owner and large_map:
+                cost -= 24.0 if d > 12.0 else 50.0
+            return max(3.01, cost)
+
+        best = min(eligible, key=score)
+        if best != owner:
+            self._signal_owner = best
+            self._signal_best_dist = math.dist(positions[best], xy)
+            self._signal_progress_at = now
+            logger.info("Warehouse signal %s -> %s (previous=%s, distance=%.1fm)",
+                        self._last_active_signal_id, best, owner, self._signal_best_dist)
+        return best
+
     def _pick_partitioned_search_target(
         self,
         vid: str,
@@ -1272,6 +1365,9 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         uncertainty_region: ScenarioUncertaintyRegion | None = None,
         min_sep_m: float = 45.0,
         elapsed_s: float = 0.0,
+        yaw: float | None = None,
+        blocked: set[str] | None = None,
+        forbidden: Sequence[OBB2D] = (),
     ) -> tuple[float, float] | None:
         """Assign a spatially separated, uncovered search waypoint to `vid` (zero pileup, zero fake-covering!)."""
         if not self._global_search_pts:
@@ -1323,7 +1419,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             too_close_to_claimed = any(
                 math.hypot(cur_pt[0] - cx, cur_pt[1] - cy) < eff_sep * 0.78 for cx, cy in claimed_targets
             )
-            stuck_on_target = (no_prog >= 20.0 and stuck_s >= 10.0) or (age >= 85.0)
+            stuck_on_target = (no_prog >= 14.0 and stuck_s >= 9.0) or no_prog >= 35.0 or age >= 85.0
             if cur_idx not in active_covered and not too_close_to_claimed and not stuck_on_target:
                 if stuck_s < 8.0:
                     claimed_targets.append(cur_pt)
@@ -1370,6 +1466,9 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             d_ego = math.hypot(px - ego_xy[0], py - ego_xy[1])
             sec_bias = 0.25 * abs(px - sec_x) if (has_local_sector_pts and sec_x is not None) else 0.0
             score_dist = d_ego + sec_bias
+            if yaw is not None and n_pts > 40:
+                bearing = math.atan2(py - ego_xy[1], px - ego_xy[0])
+                score_dist += 16.0 * (1.0 - math.cos(bearing - yaw))
             min_c = (
                 min(math.hypot(px - cx, py - cy) for cx, cy in claimed_targets)
                 if claimed_targets
@@ -1383,6 +1482,16 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         if well_sep:
             well_sep.sort(key=lambda item: item[0])
             best_idx = well_sep[0][1]
+            if yaw is not None and blocked is not None and n_pts > 40:
+                # Only plan the two most promising corridors on a new assignment.
+                def sweep_cost(item: tuple[float, int]) -> float:
+                    base, idx = item
+                    point = self._global_search_pts[idx]
+                    length = self._route_cost(vid, ego_xy, yaw, point, blocked, forbidden, elapsed_s, 14.0)
+                    gain = sum(math.dist(point, self._global_search_pts[i]) <= 29.0 for i in uncovered)
+                    return base + length - math.dist(ego_xy, point) - 3.0 * min(gain, 6)
+
+                best_idx = min(well_sep[:2], key=sweep_cost)[1]
         else:
             fallback_cands.sort(key=lambda item: item[0], reverse=True)
             best_idx = fallback_cands[0][1]
@@ -1612,7 +1721,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                 # Opportunistic key submission for ANY unverified visible signal with visible key!
                 if otype == "signal" and item.object_id not in self._verified_signals:
                     key = _extract_key(item)
-                    if key and (item.distance_m <= 8.5 or (item.state or "").strip().lower() == "key_visible"):
+                    if key and item.distance_m <= 3.0:
                         if self._can_interact(vid, item.object_id, "submit_key", elapsed_s, min_gap=0.45):
                             res = self._safe_interact(api, vid, item.object_id, "submit_key", {"key": key})
                             if res is not None and res.granted:
@@ -1630,6 +1739,8 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
         if next_signal is not None and next_signal.object_id != self._last_active_signal_id:
             prev_sig = self._last_active_signal_id
             self._last_active_signal_id = next_signal.object_id
+            self._signal_owner = None
+            self._signal_retry_after.clear()
             if (
                 prev_sig is not None
                 and next_signal.object_id not in self._seen_obj_xy
@@ -1697,30 +1808,10 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
             else None
         )
         if known_next_sig_xy is not None:
-            sig_candidates: list[tuple[float, str]] = []
-            for vid in self.signal_car_ids:
-                if vid in states:
-                    d = math.hypot(
-                        float(states[vid].pose.pos_x) - known_next_sig_xy[0],
-                        float(states[vid].pose.pos_y) - known_next_sig_xy[1],
-                    )
-                    # A disabled patrol may be nearer than every patrol on the
-                    # other side of a large map. Rank it behind mobile vehicles.
-                    stuck_pen = 1000.0 if self._vehicle_stuck_s(vid) >= 10.0 else 0.0
-                    sig_candidates.append((d + stuck_pen, vid))
-            if is_large_map and not self._roadblock_scanned:
-                for tid in self.transporter_ids:
-                    if tid in states and self._rb_stage.get(tid) == RoundaboutStage.WAIT_PREREQ:
-                        d = math.hypot(
-                            float(states[tid].pose.pos_x) - known_next_sig_xy[0],
-                            float(states[tid].pose.pos_y) - known_next_sig_xy[1],
-                        )
-                        stuck_pen = 1000.0 if self._vehicle_stuck_s(tid) >= 10.0 else 0.0
-                        # Prefer signal cars slightly (+25 m bias) unless a waiting truck is much closer
-                        sig_candidates.append((d + 25.0 + stuck_pen, tid))
-            if sig_candidates:
-                sig_candidates.sort(key=lambda item: item[0])
-                best_v = sig_candidates[0][1]
+            best_v = self._pick_signal_vehicle(
+                states, known_next_sig_xy, signal_car_blocked_roads, signal_car_forbidden, elapsed_s, is_large_map
+            )
+            if best_v is not None:
                 if best_v in self.signal_car_ids:
                     assigned_signal_cars.add(best_v)
                 claimed_targets.append(known_next_sig_xy)
@@ -1728,7 +1819,7 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                     goal_xy=known_next_sig_xy,
                     stop_at_goal=True,
                     stop_radius_m=1.8,  # Strictly inside <= 3.0 m key_visible radius (API 3.1.2)!
-                    speed_limit_mps=self.cruise_speed_mps,
+                    speed_limit_mps=min(self.cruise_speed_mps, 6.0) if is_large_map else self.cruise_speed_mps,
                     priority=8,
                     blocked_roads=signal_car_blocked_roads,
                     blocked_lanes=set(self._blocked_lanes),
@@ -1872,6 +1963,9 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                     vid=vid,
                     ego_xy=(sx, sy),
                     claimed_targets=claimed_targets,
+                    yaw=metacar_ori_z_to_yaw(float(st_s.pose.ori_z)),
+                    blocked=signal_car_blocked_roads,
+                    forbidden=signal_car_forbidden,
                     dt=dt,
                     uncertainty_region=ureg,
                     elapsed_s=elapsed_s,
@@ -2022,6 +2116,9 @@ class WarehouseLogisticsCoordinator(BaseMultiAgentCoordinator):
                                 vid=tid,
                                 ego_xy=(tx, ty),
                                 claimed_targets=claimed_targets,
+                                yaw=metacar_ori_z_to_yaw(float(st.pose.ori_z)),
+                                blocked=signal_car_blocked_roads,
+                                forbidden=signal_car_forbidden,
                                 dt=dt,
                                 uncertainty_region=ureg,
                                 elapsed_s=elapsed_s,

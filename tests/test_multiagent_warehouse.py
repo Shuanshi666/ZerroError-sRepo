@@ -427,6 +427,104 @@ class _MockWarehouseEnv:
 
 
 class TestWarehouseLogisticsDigitalTwin(unittest.TestCase):
+    def test_reverse_respects_edge_of_long_closed_road(self) -> None:
+        from core import OBB2D
+        from multiagent import DynamicRoadGraph, FleetMotionController, VehicleGoal
+
+        env = _MockWarehouseEnv("v2")
+        sd = env.static_data
+        sd.static_objects.clear()
+        env.veh["Truck_A"][:3] = [10., 0., 0.]
+        states = {"Truck_A": env.get_states()["Truck_A"]}
+        for y, blocked in ((0., True), (12., False)):
+            with self.subTest(y=y):
+                fleet = FleetMotionController(sd, DynamicRoadGraph(sd.roads), warehouse_traffic=True)
+                mv = fleet.vehicles["Truck_A"]
+                mv._reverse_recover_timer = 1.0
+                mv._reverse_start_xy = (10., 0.)
+                zone = OBB2D(cx=-14., cy=y, length=41., width=5., yaw=0.)
+                goal = VehicleGoal(goal_xy=(70., 0.), forbidden_zones=[zone])
+                cmd = fleet.compute_controls(states, {}, {"Truck_A": goal}, 0.055)["Truck_A"]
+                self.assertEqual(mv._reverse_recover_timer == 0., blocked)
+                if blocked:
+                    self.assertNotEqual(cmd.gear, GearMode.REVERSE)
+
+    def test_stalled_launch_only_on_clear_road(self) -> None:
+        from multiagent import DynamicRoadGraph, FleetMotionController, VehicleGoal
+
+        for case in ("clear", "red", "stop_line", "cone"):
+            with self.subTest(case=case):
+                env = _MockWarehouseEnv("v2")
+                sd = env.static_data
+                sd.roads[:] = [_make_road("east", 0., 0., 100., 0.,
+                               stop_line=[Vector2(15., -2.), Vector2(15., 2.)])]
+                sd.static_objects.clear()
+                if case == "cone":
+                    sd.static_objects.append(StaticObjectInfo(
+                        id="cone", category="cone", display_name="cone", position=Vector3(16., 0., 0.),
+                        orientation_degrees=Vector3(0., 0., 0.), length_m=2., width_m=4., height_m=0.8))
+                fleet = FleetMotionController(sd, DynamicRoadGraph(sd.roads), warehouse_traffic=True)
+                env.veh["Truck_A"][:3] = [10., 0., 0.]
+                states = {"Truck_A": env.get_states()["Truck_A"]}
+                mv = fleet.vehicles["Truck_A"]
+                mv.lon_ctrl._high_torque_1st_gear = True
+                goal = VehicleGoal(goal_xy=(70., 0.), speed_limit_mps=10., obey_traffic_lights=True,
+                                   stop_line_hold_point=(14., 0.) if case == "stop_line" else None)
+                lights = [ScenarioTrafficSignalState(road_id="east", signal_group="EW", color="red",
+                          cycle_elapsed_seconds=5., seconds_until_change=10.)] if case == "red" else []
+                obs = ScenarioObservation(vehicle_id="Truck_A", position=Vector3(10., 0., 0.), traffic_signals=lights)
+                commands = []
+                for _ in range(45):
+                    cmd = fleet.compute_controls(states, {"Truck_A": obs}, {"Truck_A": goal}, 0.055)["Truck_A"]
+                    states["Truck_A"].control = cmd
+                    commands.append(cmd)
+                peak = max(v.throttle for v in commands if v.gear != GearMode.REVERSE)
+                if case == "clear":
+                    self.assertGreater(peak, 0.015)
+                    self.assertLessEqual(peak, 0.018)
+                else:
+                    self.assertLessEqual(peak, 0.0095)
+                if case in ("red", "stop_line"):
+                    self.assertFalse(any(v.gear == GearMode.REVERSE for v in commands))
+
+    def test_signal_route_cost_cache_and_no_progress_handoff(self) -> None:
+        from unittest.mock import patch
+        from core import build_reference_path
+        import numpy as np
+
+        env = _MockWarehouseEnv("v2")
+        coord = WarehouseLogisticsCoordinator()
+        coord.on_start(env, env.static_data, env.get_task())
+        env.veh["Sig_1"][:3] = [80., 0., 0.]
+        env.veh["Sig_2"][:3] = [30., 0., 0.]
+        states = {k: v for k, v in env.get_states().items() if k.startswith("Sig")}
+
+        def plan(start, goal, **kwargs):
+            end = (84., 0.) if start[0] == 80. else goal
+            points = np.array([[*start, 0.], [*end, 0.]])
+            return build_reference_path(points), ["link"]
+
+        with patch.object(coord.road_graph, "plan_route", side_effect=plan) as route:
+            for now in (0., 0.1):
+                owner = coord._pick_signal_vehicle(states, (100., 0.), set(), [], now, True)
+                self.assertEqual(owner, "Sig_2")
+            self.assertEqual(route.call_count, 2)
+            # A detour is available again, but the assigned car is circling.
+            states["Sig_1"].pose.pos_x = 78.
+            owner = coord._pick_signal_vehicle(states, (100., 0.), set(), [], 25., True)
+            self.assertEqual(owner, "Sig_1")
+            self.assertGreater(coord._signal_retry_after["Sig_2"], 25.)
+
+    def test_no_jump_to_distant_parallel_lane_after_second_signal(self) -> None:
+        env = _MockWarehouseEnv("v1")
+        coord = WarehouseLogisticsCoordinator()
+        coord.on_start(env, env.static_data, env.get_task())
+        path, roads = coord.road_graph.plan_route(
+            (18.6, 69.7), (60., 0.), start_yaw=-0.3,
+            blocked_roads=coord._roundabout_road_ids, forbidden_zones=coord._closed_road_zones)
+        self.assertIn("R_west_S", roads)
+        self.assertLess(path.sample_at_s(15.)[0], 10.)
+
     def test_signal_reassignment_to_mobile_patrol(self) -> None:
         env = _MockWarehouseEnv(level="v2")
         env.verified_signals.append("Signal_A")

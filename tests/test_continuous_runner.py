@@ -680,7 +680,10 @@ class TestContinuousDispatcher(unittest.TestCase):
     def test_tjunction_flat_route_with_live_uphill_pitch(self) -> None:
         self._run_parked_slope_handoff(False)
 
-    def _run_parked_slope_handoff(self, has_route_grade: bool) -> None:
+    def test_tjunction_missing_grade_and_pitch_after_parking(self) -> None:
+        self._run_parked_slope_handoff(False, live_pitch=False)
+
+    def _run_parked_slope_handoff(self, has_route_grade: bool, live_pitch: bool = True) -> None:
         slope_deg = 15.0
         tan15 = math.tan(math.radians(slope_deg)) if has_route_grade else 0.0
         # Uphill for x in [0..15 m], then flat crest x in [15..75 m] (matches real x=2387->2402->2462)
@@ -747,7 +750,9 @@ class TestContinuousDispatcher(unittest.TestCase):
         max_slope_th = 0.0
         min_v = 0.0
 
-        for f in range(180):  # 6.0 s
+        for f in range(250):  # Include the post-crest gear change.
+            if f == 180:
+                self.assertGreater(x, 16.0, f"Failed to climb in 6 s (x={x:.2f} m)")
             on_hill = x < 15.0
             cur_slope_rad = math.radians(slope_deg) if on_hill else 0.0
             vc = ctrl.step(
@@ -757,7 +762,7 @@ class TestContinuousDispatcher(unittest.TestCase):
                     used_t=f * dt,
                     sub_scene="丁字路口通行",
                     end_pt=Vector3(70.0, 0.0, 15.0 * tan15),
-                    ori_y_deg=-slope_deg if on_hill else 0.0,
+                    ori_y_deg=-slope_deg if on_hill and live_pitch else 0.0,
                     act_throttle=th_pipe[0],
                     act_brake=br_pipe[0],
                     gear=act_gear,

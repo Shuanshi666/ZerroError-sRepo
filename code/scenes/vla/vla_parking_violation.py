@@ -45,6 +45,7 @@ if str(_CODE_DIR) not in sys.path:
 
 from metacar import (  # noqa: E402
     CameraFrame,
+    GearMode,
     ObstacleInfo,
     ObstacleType,
     ParkingResult,
@@ -636,6 +637,19 @@ def _find_candidate_vehicle_patches(image_bgr: np.ndarray, max_patches: int = 3)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cands: list[tuple[float, tuple[int, int, int, int]]] = []
     band_area = float(band.shape[0] * band.shape[1])
+    # Small white lettering on a colored door can merge with the entire
+    # yellow grid in the combined mask. Group the glyphs independently.
+    letters = cv2.morphologyEx(bright_white, cv2.MORPH_CLOSE, np.ones((3, 7), np.uint8))
+    for cnt in cv2.findContours(letters, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if not (5 <= bh <= 35 and 14 <= bw <= 130 and 1.6 <= bw / bh <= 6.5):
+            continue
+        density = cv2.countNonZero(bright_white[y:y+bh, x:x+bw]) / (bw * bh)
+        if not 0.08 <= density <= 0.68:
+            continue
+        px, py = max(10, bw // 3), max(9, bh)
+        crop = (max(0, x-px), max(0, y_top+y-py), min(w, x+bw+px), min(h, y_top+y+bh+py))
+        cands.append((band_area + bw * bh, crop))
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
         if area < 0.002 * band_area or area > 0.35 * band_area:
@@ -872,6 +886,7 @@ class VLAParkingPatrolState(Enum):
     PATROL_DRIVE = "PATROL_DRIVE"
     INSPECT_HOLD = "INSPECT_HOLD"
     REVERSE_ESCAPE = "REVERSE_ESCAPE"
+    WAIT_FOR_OCR = "WAIT_FOR_OCR"
     SUBMIT_DONE = "SUBMIT_DONE"
 
 
@@ -947,6 +962,7 @@ class VLAParkingViolationController(BaseSceneController):
         self._extra_info_stickers: dict[int, str] = {}
         self._visual_tracks: dict[str, _VisualParkingTrack] = {}
         self._vision_scan_cycle: int = 0
+        self._camera_last_scan: dict[str, int] = {}
         self._virtual_obstacles: list[ObstacleInfo] = []
         self._next_virtual_id: int = -1000
 
@@ -962,6 +978,7 @@ class VLAParkingViolationController(BaseSceneController):
         self._active_goal_xy: tuple[float, float] | None = None
         self._nav_path: ReferencePath | None = None
         self._submitted_output: VLAExtensionOutput | None = None
+        self._ocr_deadline = 0.0
         self._visited_targets: set[int] = set()
         self._visited_vision_sids: set[str] = set()
 
@@ -1006,6 +1023,7 @@ class VLAParkingViolationController(BaseSceneController):
         self._extra_info_stickers = {}
         self._visual_tracks = {}
         self._vision_scan_cycle = 0
+        self._camera_last_scan.clear()
         self._virtual_obstacles = []
         self._next_virtual_id = -1000
         self._coverage_wps = []
@@ -1129,7 +1147,11 @@ class VLAParkingViolationController(BaseSceneController):
     ) -> ObstacleInfo:
         """Register or update a persistent virtual static obstacle for collision-free A* planning."""
         for idx, existing in enumerate(self._virtual_obstacles):
-            if math.hypot(float(existing.pos_x) - wx, float(existing.pos_y) - wy) <= 2.3:
+            # A revised depth estimate for the same sticker must move its
+            # existing footprint. Neighboring numbered cars stay distinct.
+            identified = tag.startswith("veh_") and str(existing.extra_info).startswith("veh_")
+            same = tag == existing.extra_info if identified else math.hypot(existing.pos_x-wx, existing.pos_y-wy) <= 2.3
+            if same:
                 # Blend toward newer estimate for smoother map stability
                 nx = 0.65 * float(existing.pos_x) + 0.35 * wx
                 ny = 0.65 * float(existing.pos_y) + 0.35 * wy
@@ -1389,7 +1411,16 @@ class VLAParkingViolationController(BaseSceneController):
             d = math.hypot(wx - ego_x, wy - ego_y)
             if d <= eff_cov_radius:
                 self._visited_coverage.add(idx)
-            elif d <= 14.0 and any(point_in_obb_margin(wx, wy, obb, margin=1.6) for obb in static_obbs):
+            elif (not self._has_lidar_obstacles and d <= 10.0 and any(
+                tr.triangulated_xy is not None and tr.is_confirmed()
+                and tr.min_dist_m <= 8.0 and 0.0 <= self._elapsed - tr.last_seen_t <= 1.5
+                and math.dist(tr.triangulated_xy, (wx, wy)) <= 3.0
+                for tr in self._visual_tracks.values()
+            )):
+                # The waypoint itself is occupied. A fresh close-up and
+                # two-view localization suffice without driving into the car.
+                self._visited_coverage.add(idx)
+            elif self._has_lidar_obstacles and d <= 14.0 and any(point_in_obb_margin(wx, wy, obb, margin=1.6) for obb in static_obbs):
                 self._visited_coverage.add(idx)
 
     def _refresh_violations(self, static_vehicles: list[ObstacleInfo]) -> None:
@@ -1488,10 +1519,12 @@ class VLAParkingViolationController(BaseSceneController):
                 ignore_signboard_lines=True,
             )
             # Pass 2: Focused zoomed OpenCV vehicle/badge patches + 2.5x tiled halves for wide-angle 120-deg FOV
-            if (not dets or deep_patch_scan) and isinstance(self.ocr, SignboardOCR):
+            if isinstance(self.ocr, SignboardOCR):
                 seen_codes = {d.code for d in dets}
-                patch_rois: list[tuple[float, float, float, float]] = list(_find_candidate_vehicle_patches(img, max_patches=3))
-                if not dets and deep_patch_scan:
+                patch_rois: list[tuple[float, float, float, float]] = list(
+                    _find_candidate_vehicle_patches(img, max_patches=3 if deep_patch_scan else 1)
+                )
+                if not dets and not patch_rois and deep_patch_scan:
                     patch_rois.extend([(0.0, 0.34, 0.56, 0.84), (0.44, 0.34, 1.0, 0.84)])
                 for pbox in patch_rois:
                     sub_dets = _extract_sticker_detections(
@@ -1509,6 +1542,9 @@ class VLAParkingViolationController(BaseSceneController):
                         if sd.code not in seen_codes:
                             seen_codes.add(sd.code)
                             dets.append(sd)
+                    if not sub_dets and self.collector.enabled and max(pbox) > 1:
+                        x1, y1, x2, y2 = map(int, pbox)
+                        self.collector.save_crop("t2_unread", cam_id, img[y1:y2, x1:x2])
 
             for det in dets:
                 sx1, sy1, sx2, sy2 = det.bbox_xyxy
@@ -1622,7 +1658,7 @@ class VLAParkingViolationController(BaseSceneController):
                         has_white_line=bool(f["has_white_line"]),
                         now_t=float(f["snap_t"]),
                     )
-                    if track.best_xy is not None:
+                    if track.best_xy is not None and track.is_confirmed():
                         # Register visually localized parked car as a virtual obstacle to prevent collisions!
                         self._add_virtual_obstacle(
                             track.best_xy[0],
@@ -1756,15 +1792,17 @@ class VLAParkingViolationController(BaseSceneController):
             ranked = self._rank_region_facing_cameras(cam_poses, frames)
             if not ranked:
                 return
-            # Alternate top-2 facing cameras + remaining cameras on every 3rd cycle so all 4 cams scan!
+            # One view looks at the lot, one covers the least recently seen
+            # camera. Use camera identity as rankings change during turns.
             cycle = self._vision_scan_cycle
             self._vision_scan_cycle += 1
             if len(ranked) <= 2:
                 chosen = ranked
-            elif cycle % 3 == 2:
-                chosen = [ranked[0], ranked[2]]
             else:
-                chosen = ranked[:2]
+                other = min(ranked[1:], key=lambda r: self._camera_last_scan.get(r[0], -1))
+                chosen = [ranked[0], other]
+            for cid, *_ in chosen:
+                self._camera_last_scan[cid] = cycle
             snapshots = [
                 (cid, img.copy(), cpose, intr, self._elapsed)
                 for cid, img, cpose, intr in chosen
@@ -2008,7 +2046,9 @@ class VLAParkingViolationController(BaseSceneController):
         ]
         if remaining_cov:
             # Follow pre-computed smooth TSP order (prevents hairpin greedy zigzags!)
-            best_idx, best_pt = remaining_cov[0]
+            best_idx, best_pt = min(
+                remaining_cov, key=lambda item: self._wp_escape_counts.get(f"cov_{item[0]}", 0) // 2
+            )
             allow_res = self._coverage_allow_res[best_idx] if best_idx < len(self._coverage_allow_res) else None
             # If lidar obstacles ARE populated, skip interior restricted-lot waypoints (we already know all obs!)
             if self._has_lidar_obstacles and allow_res is not None:
@@ -2064,13 +2104,14 @@ class VLAParkingViolationController(BaseSceneController):
         ego_yaw: float,
         ego_len: float,
         reason: str,
-        obs_dist_m: float,
+        obs_dist_m: float | None,
         clear_side: int = 1,
     ) -> None:
-        place_dist = clamp(obs_dist_m, 0.5 * ego_len + 1.0, 6.5)
-        ox = ego_x + place_dist * math.cos(ego_yaw)
-        oy = ego_y + place_dist * math.sin(ego_yaw)
-        self._add_virtual_obstacle(ox, oy, length_m=3.8, width_m=2.4, tag=f"esc_{reason}")
+        if obs_dist_m is not None:
+            place_dist = clamp(obs_dist_m, 0.5 * ego_len + 1.0, 6.5)
+            ox = ego_x + place_dist * math.cos(ego_yaw)
+            oy = ego_y + place_dist * math.sin(ego_yaw)
+            self._add_virtual_obstacle(ox, oy, length_m=3.8, width_m=2.4, tag=f"esc_{reason}")
 
         key = self._active_wp_key()
         self._wp_escape_counts[key] = self._wp_escape_counts.get(key, 0) + 1
@@ -2084,12 +2125,20 @@ class VLAParkingViolationController(BaseSceneController):
         self._stall_anchor_xy = None
         self._visual_obs_streak = 0
         logger.warning(
-            "VLA-T2 Entering REVERSE_ESCAPE (reason=%s, virt_obs=(%.2f,%.2f), count=%d)",
+            "VLA-T2 Entering REVERSE_ESCAPE (reason=%s, ego=(%.2f,%.2f), count=%d)",
             reason,
-            ox,
-            oy,
+            ego_x,
+            ego_y,
             self._wp_escape_counts[key],
         )
+
+    def _request_submission(self) -> None:
+        if self._ocr_worker.is_busy and self._elapsed < self.safety_submit_time_s:
+            self._ocr_deadline = min(self.safety_submit_time_s, self._elapsed + 3.0)
+            self.state = VLAParkingPatrolState.WAIT_FOR_OCR
+            return
+        self._submitted_output = self._finalize_submission()
+        self.state = VLAParkingPatrolState.SUBMIT_DONE
 
     def _finalize_submission(self) -> VLAExtensionOutput:
         self._consume_ocr_results()
@@ -2196,7 +2245,13 @@ class VLAParkingViolationController(BaseSceneController):
         cam_poses = _resolve_all_camera_poses(cam_infos, frames, ego_x, ego_y, ego_z, ego_yaw) if frames else {}
 
         # Opportunistically inspect visible targets (lidar crops OR pure-vision surround cameras!)
-        if self._frame_count % self._ocr_interval == 0 or self.state == VLAParkingPatrolState.INSPECT_HOLD:
+        if self.state == VLAParkingPatrolState.WAIT_FOR_OCR:
+            if not self._ocr_worker.is_busy or self._elapsed >= self._ocr_deadline:
+                self._submitted_output = self._finalize_submission()
+                self.state = VLAParkingPatrolState.SUBMIT_DONE
+        elif self.state != VLAParkingPatrolState.SUBMIT_DONE and (
+            self._frame_count % self._ocr_interval == 0 or self.state == VLAParkingPatrolState.INSPECT_HOLD
+        ):
             self._inspect_visible_targets(ego_x, ego_y, ego_z, ego_yaw, msg, frames, cam_poses)
 
         # Safety timeout fallback before 1000s total limit
@@ -2219,8 +2274,7 @@ class VLAParkingViolationController(BaseSceneController):
                 self._init_coverage_plan(ego_x, ego_y)
                 self._update_coverage_progress(ego_x, ego_y, all_obs)
                 if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                    self._submitted_output = self._finalize_submission()
-                    self.state = VLAParkingPatrolState.SUBMIT_DONE
+                    self._request_submission()
             vc = VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
             self._record_cmd(vc, speed)
             return vc, self._submitted_output
@@ -2297,7 +2351,7 @@ class VLAParkingViolationController(BaseSceneController):
                 self._record_cmd(vc, speed)
                 return vc, None
 
-            # settle_post -> replan cleanly around virtual obstacle or skip blocked waypoint
+            # Defer blocked coverage points without claiming the car visited them.
             lon_out = self.lon_ctrl.compute(
                 ego_speed=speed,
                 dt=dt_eff,
@@ -2318,11 +2372,10 @@ class VLAParkingViolationController(BaseSceneController):
                         self._visited_targets.add(self._active_wp.target_id)
                     elif self._active_mode == "vision_vantage" and self._active_vision_sid is not None:
                         self._visited_vision_sids.add(self._active_vision_sid)
-                    elif self._active_mode == "coverage" and self._active_cov_idx is not None:
-                        self._visited_coverage.add(self._active_cov_idx)
+                    elif self._active_mode == "coverage" and goal_blocked:
+                        self._wp_escape_counts[wp_key] = max(2, self._wp_escape_counts.get(wp_key, 0))
                     if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                        self._submitted_output = self._finalize_submission()
-                        self.state = VLAParkingPatrolState.SUBMIT_DONE
+                        self._request_submission()
                 elif self._active_goal_xy is not None:
                     self._nav_path = self._plan_path_to(
                         ego_x,
@@ -2369,8 +2422,7 @@ class VLAParkingViolationController(BaseSceneController):
             ):
                 self._visited_targets.add(self._active_wp.target_id)
                 if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                    self._submitted_output = self._finalize_submission()
-                    self.state = VLAParkingPatrolState.SUBMIT_DONE
+                    self._request_submission()
                     lon_out = self.lon_ctrl.compute(
                         ego_speed=speed,
                         dt=dt_eff,
@@ -2388,8 +2440,7 @@ class VLAParkingViolationController(BaseSceneController):
                 if tr is None or (tr.is_confirmed() and (tr.triangulated_xy is not None or tr.min_dist_m <= 7.5)):
                     self._visited_vision_sids.add(self._active_vision_sid)
                     if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                        self._submitted_output = self._finalize_submission()
-                        self.state = VLAParkingPatrolState.SUBMIT_DONE
+                        self._request_submission()
                         lon_out = self.lon_ctrl.compute(
                             ego_speed=speed,
                             dt=dt_eff,
@@ -2408,8 +2459,7 @@ class VLAParkingViolationController(BaseSceneController):
                 if self._active_cov_idx in self._visited_coverage or math.hypot(gx_c - ego_x, gy_c - ego_y) <= 4.0:
                     self._visited_coverage.add(self._active_cov_idx)
                     if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                        self._submitted_output = self._finalize_submission()
-                        self.state = VLAParkingPatrolState.SUBMIT_DONE
+                        self._request_submission()
                         lon_out = self.lon_ctrl.compute(
                             ego_speed=speed,
                             dt=dt_eff,
@@ -2534,7 +2584,8 @@ class VLAParkingViolationController(BaseSceneController):
             # Sustained stall detector (catches pushing into ANY unreported obstacle within ~1.0 s!)
             eff_th = actual_throttle if actual_throttle is not None else self._prev_cmd_throttle
             want_move = (stop_dist is None or stop_dist > 1.2) and (lead is None or lead.gap > 5.0)
-            if want_move and max(self._prev_cmd_throttle, eff_th) >= 0.022 and abs(speed) < 0.08:
+            if (want_move and actual_gear == GearMode.DRIVE and self._prev_cmd_brake <= 0.01
+                    and max(self._prev_cmd_throttle, eff_th) >= 0.008 and abs(speed) < 0.08):
                 if self._stall_anchor_xy is None:
                     self._stall_anchor_xy = (ego_x, ego_y)
                 disp = math.hypot(ego_x - self._stall_anchor_xy[0], ego_y - self._stall_anchor_xy[1])
@@ -2544,8 +2595,11 @@ class VLAParkingViolationController(BaseSceneController):
                     self._stall_anchor_xy = (ego_x, ego_y)
                     self._stall_timer = 0.0
                 if self._stall_timer >= 0.90:
+                    # Low launch torque alone is insufficient evidence for
+                    # adding a permanent obstacle at an unknown position.
+                    hit_dist = 0.5 * ego_len + 1.3 if eff_th >= 0.022 else None
                     self._enter_reverse_escape(
-                        ego_x, ego_y, ego_yaw, ego_len, "stall", 0.5 * ego_len + 1.3, self._visual_obs_clear_side
+                        ego_x, ego_y, ego_yaw, ego_len, "stall", hit_dist, self._visual_obs_clear_side
                     )
                     lon_out = self.lon_ctrl.compute(
                         ego_speed=speed,
@@ -2563,13 +2617,13 @@ class VLAParkingViolationController(BaseSceneController):
                 self._stall_anchor_xy = None
 
             # Distinguish dynamic moving traffic (yield patiently) vs stationary blocker (replan A* / escape!)
-            dynamic_yield = lead is not None and lead.lead_speed >= 0.35 and not hard_block
+            dynamic_yield = bool(vrus) or (lead is not None and abs(lead.lead_speed) >= 0.35)
             stationary_block = (
                 hard_block or (lead is not None and lead.gap < 5.5 and lead.lead_speed < 0.35)
             ) and abs(speed) < 0.30
             if stationary_block and not dynamic_yield:
                 self._blocked_timer += dt_eff
-                if self._blocked_timer >= 1.4 and self._replan_attempts < 2:
+                if self._blocked_timer >= 1.4 and self._replan_attempts < 1:
                     self._blocked_timer = 0.0
                     self._replan_attempts += 1
                     logger.info("VLA-T2 Blocked by stationary obstacle -> replanning (attempt %d)", self._replan_attempts)
@@ -2582,17 +2636,12 @@ class VLAParkingViolationController(BaseSceneController):
                         allow_restricted_id=self._active_allow_res,
                     )
                     self.lat_ctrl.reset(keep_calibration=True)
-                elif self._blocked_timer >= 2.2:
+                elif self._blocked_timer >= 1.6:
                     self._blocked_timer = 0.0
-                    if self._active_mode == "vantage" and self._active_wp is not None:
-                        self._visited_targets.add(self._active_wp.target_id)
-                    elif self._active_mode == "vision_vantage" and self._active_vision_sid is not None:
-                        self._visited_vision_sids.add(self._active_vision_sid)
-                    elif self._active_mode == "coverage" and self._active_cov_idx is not None:
-                        self._visited_coverage.add(self._active_cov_idx)
-                    if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                        self._submitted_output = self._finalize_submission()
-                        self.state = VLAParkingPatrolState.SUBMIT_DONE
+                    self._enter_reverse_escape(
+                        ego_x, ego_y, ego_yaw, ego_len, "stationary", None, self._visual_obs_clear_side
+                    )
+                    stop_dist = 0.0
             else:
                 self._blocked_timer = 0.0
 
@@ -2672,8 +2721,7 @@ class VLAParkingViolationController(BaseSceneController):
 
             if done_hold:
                 if not self._select_next_waypoint(ego_x, ego_y, ego_yaw, msg):
-                    self._submitted_output = self._finalize_submission()
-                    self.state = VLAParkingPatrolState.SUBMIT_DONE
+                    self._request_submission()
                     vc = VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
                     self._record_cmd(vc, speed)
                     return vc, self._submitted_output
