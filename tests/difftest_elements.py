@@ -30,12 +30,7 @@ from metacar import (
     GearMode, MainVehicleInfo, ObstacleInfo, ObstacleType, PoseGnss,
     SceneStaticData, SceneStatus, SensorInfo, SimCarMsg, Vector3,
 )
-from scenes.elements.e01_straight import StraightController
-from scenes.elements.e03_follow import FollowController
-from scenes.elements.e16_slope_parking import SlopeParkingController
-from scenes.elements.e18_crossroad import CrossroadController
-from scenes.elements.e25_green_no_entry import GreenNoEntryController
-
+import importlib, inspect, struct
 def run_probe(ctrl_cls, slope_deg=0.0):
     ctrl = ctrl_cls()
     route = [Vector3(float(i * 2), 0.0, 0.0) for i in range(60)]
@@ -64,18 +59,20 @@ def run_probe(ctrl_cls, slope_deg=0.0):
             SceneStatus=SceneStatus(SubSceneName="", UsedTime=step_i * 0.05, TimeLimit=100.0, EndPoint=Vector3(110.0, 0.0, 0.0)),
         )
         vc = ctrl.step(msg, [], 0.05)
-        h.update(f"{vc.throttle:.6f},{vc.brake:.6f},{vc.steering:.6f},{vc.gear.value};".encode())
+        h.update(struct.pack("!ddd", vc.throttle, vc.brake, vc.steering))
+        h.update(f"{vc.gear.value};".encode())
         v = max(0.0, v + (3.2 * vc.throttle - 4.0 * vc.brake) * 0.05)
         x += v * 0.05
-    return h.hexdigest()[:16]
+    return h.hexdigest()
 
-out = {
-    "e01": run_probe(StraightController),
-    "e03": run_probe(FollowController),
-    "e16": run_probe(SlopeParkingController, slope_deg=10.0),
-    "e18": run_probe(CrossroadController),
-    "e25": run_probe(GreenNoEntryController),
-}
+out = {}
+for path in sorted((Path(code_dir) / "scenes" / "elements").glob("e[0-9][0-9]_*.py")):
+    mod = importlib.import_module("scenes.elements." + path.stem)
+    cls, = [obj for name, obj in inspect.getmembers(mod, inspect.isclass)
+            if obj.__module__ == mod.__name__ and name.endswith("Controller")]
+    key = path.stem[:3]
+    out[key] = run_probe(cls, slope_deg=10.0 if key == "e16" else 0.0)
+assert set(out) == {f"e{i:02d}" for i in range(1, 28)}
 print(json.dumps(out))
 """
 
@@ -97,10 +94,15 @@ class TestElementsZeroRegressionDifftest(unittest.TestCase):
         )
 
     def test_bit_exact_difftest_against_git_baseline(self) -> None:
+        for revision in (_BASELINE_COMMIT, "HEAD"):
+            with self.subTest(revision=revision):
+                self._compare_revision(revision)
+
+    def _compare_revision(self, revision: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             archive = subprocess.run(
-                ["git", "archive", _BASELINE_COMMIT, "code/core", "code/scenes/elements"],
+                ["git", "archive", revision, "code/core", "code/scenes/elements"],
                 cwd=str(_REPO_ROOT),
                 capture_output=True,
                 check=True,
@@ -118,13 +120,13 @@ class TestElementsZeroRegressionDifftest(unittest.TestCase):
             probe_file.write_text(_PROBE_SCRIPT, encoding="utf-8")
 
             res_base = subprocess.run(
-                [sys.executable, str(probe_file), str(tmp_root / "code")],
+                [sys.executable, "-B", str(probe_file), str(tmp_root / "code")],
                 capture_output=True,
                 text=True,
                 check=True,
             )
             res_curr = subprocess.run(
-                [sys.executable, str(probe_file), str(_REPO_ROOT / "code")],
+                [sys.executable, "-B", str(probe_file), str(_REPO_ROOT / "code")],
                 capture_output=True,
                 text=True,
                 check=True,

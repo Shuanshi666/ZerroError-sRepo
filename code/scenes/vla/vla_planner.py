@@ -236,7 +236,7 @@ def compute_building_entrance_candidates(
     all_buildings: Sequence[BuildingInfo] = (),
     regions: Sequence[RegionInfo] = (),
     obstacles: Sequence[ObstacleInfo] = (),
-    clearance_m: float = 3.8,
+    clearance_m: float = 4.2,
     location_phrase: str = "",
     roads: Sequence[Any] = (),
 ) -> list[tuple[float, float]]:
@@ -246,9 +246,9 @@ def compute_building_entrance_candidates(
     1. Explicit compass cues in `location_phrase` (e.g. '西入口', '南门', '东门', '北门').
     2. Interior courtyard / road-facing primary facade detection so ALL points along the primary
        long facade are tried consecutively BEFORE driving around to the opposite facade.
-    3. Chinese residential unit ordering along the long facade (West -> Center -> East for 一单元,
-       Center -> East -> West for 二单元, East -> Center -> West for 三单元).
-    4. Center of the 8m x 8m doorway zone (`clearance_m = 3.8`).
+    3. Chinese residential 2-unit symmetric facade ordering along the long facade:
+       West -> Center -> East for 一单元, East -> Center -> West for 二单元 / 三单元.
+    4. Center of the 8m x 8m doorway zone (`clearance_m = 4.2`).
     """
     obb = building_to_obb(building)
     hl = 0.5 * obb.length + clearance_m
@@ -361,7 +361,7 @@ def compute_building_entrance_candidates(
     east_proj = tan_wx if abs(tan_wx) >= 0.35 else tan_wy
     west_sign = -1.0 if east_proj >= 0.0 else 1.0
     use_three_pts = (long_span >= 14.0) or (has_unit_cue and long_span >= 10.0)
-    off = 0.29 * long_span
+    off = min(0.355 * long_span, max(0.28 * long_span, 0.5 * long_span - 5.0))
 
     def _face_offsets(mid_wx: float, mid_wy: float) -> list[float]:
         if not use_three_pts:
@@ -371,7 +371,7 @@ def compute_building_entrance_candidates(
         if unit_num == 1:
             return [u_west, 0.0, u_east]
         if unit_num == 2:
-            return [0.0, u_east, u_west]
+            return [u_east, 0.0, u_west]
         if unit_num == 3:
             return [u_east, 0.0, u_west]
         # No specific unit number: start with center, then nearer end, then farther end
@@ -468,7 +468,7 @@ def compute_building_entrance_goal(
     all_buildings: Sequence[BuildingInfo] = (),
     regions: Sequence[RegionInfo] = (),
     obstacles: Sequence[ObstacleInfo] = (),
-    clearance_m: float = 3.8,
+    clearance_m: float = 4.2,
     location_phrase: str = "",
     roads: Sequence[Any] = (),
 ) -> tuple[float, float]:
@@ -698,6 +698,40 @@ def plan_vla_grid_path(
             if init_err <= math.radians(18.0):
                 return pts_in
 
+            # Guard against 1D collinear Hermite cusp when goal is directly behind ego (>135 deg):
+            # route a smooth lateral U-turn waypoint strictly AWAY from buildings/obstacles instead!
+            if init_err > math.radians(135.0):
+                left_nx, left_ny = -math.sin(ego_yaw), math.cos(ego_yaw)
+                best_uturn: list[tuple[float, float]] | None = None
+                for lat_r in (7.5, 6.2, 5.2):
+                    for side in (1.0, -1.0):
+                        mid1 = (
+                            p0[0] + 2.8 * math.cos(ego_yaw) + side * 0.55 * lat_r * left_nx,
+                            p0[1] + 2.8 * math.sin(ego_yaw) + side * 0.55 * lat_r * left_ny,
+                        )
+                        mid2 = (
+                            p0[0] + 0.5 * math.cos(ego_yaw) + side * lat_r * left_nx,
+                            p0[1] + 0.5 * math.sin(ego_yaw) + side * lat_r * left_ny,
+                        )
+                        mid3 = (
+                            p0[0] - 3.5 * math.cos(ego_yaw) + side * 0.75 * lat_r * left_nx,
+                            p0[1] - 3.5 * math.sin(ego_yaw) + side * 0.75 * lat_r * left_ny,
+                        )
+                        if (
+                            not _is_point_blocked(mid1[0], mid1[1])
+                            and not _is_point_blocked(mid2[0], mid2[1])
+                            and not _is_point_blocked(mid3[0], mid3[1])
+                            and _segment_clear(p0, mid1)
+                            and _segment_clear(mid1, mid2)
+                            and _segment_clear(mid2, mid3)
+                            and _segment_clear(mid3, pts_in[-1])
+                        ):
+                            best_uturn = [p0, mid1, mid2, mid3] + pts_in[1:]
+                            break
+                    if best_uturn is not None:
+                        break
+                return best_uturn if best_uturn is not None else pts_in
+
             total_d = sum(
                 math.hypot(pts_in[i + 1][0] - pts_in[i][0], pts_in[i + 1][1] - pts_in[i][1])
                 for i in range(len(pts_in) - 1)
@@ -915,8 +949,37 @@ def plan_vla_grid_path(
             if len(pts_in) < 3:
                 return pts_in
 
+            # Step 0: Collapse short grid-aliasing micro-edges (< 3.5 m) flanked by long segments (>= 5.0 m)
+            # into their clean ray-intersection apex so minor start offsets never skip corner filleting!
+            collapsed = list(pts_in)
+            changed = True
+            while changed and len(collapsed) >= 4:
+                changed = False
+                for i in range(1, len(collapsed) - 2):
+                    p0, p1, p2, p3 = collapsed[i - 1], collapsed[i], collapsed[i + 1], collapsed[i + 2]
+                    l01 = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                    l12 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    l23 = math.hypot(p3[0] - p2[0], p3[1] - p2[1])
+                    if l12 < 3.5 and l01 >= 5.0 and l23 >= 5.0:
+                        d1x, d1y = (p1[0] - p0[0]) / l01, (p1[1] - p0[1]) / l01
+                        d2x, d2y = (p3[0] - p2[0]) / l23, (p3[1] - p2[1]) / l23
+                        denom = d1x * d2y - d1y * d2x
+                        if abs(denom) > 0.15:
+                            rx, ry = p2[0] - p1[0], p2[1] - p1[1]
+                            t = (rx * d2y - ry * d2x) / denom
+                            if -1.0 <= t <= 6.0:
+                                apex = (p1[0] + t * d1x, p1[1] + t * d1y)
+                                if (
+                                    not _is_point_blocked(apex[0], apex[1])
+                                    and _segment_clear(p0, apex)
+                                    and _segment_clear(apex, p3)
+                                ):
+                                    collapsed = collapsed[:i] + [apex] + collapsed[i + 2 :]
+                                    changed = True
+                                    break
+
             # Step 1: Push tight inner-obstacle corners outward into open space when clear
-            adjusted = list(pts_in)
+            adjusted = list(collapsed)
             for i in range(1, len(adjusted) - 1):
                 p_prev = adjusted[i - 1]
                 p_cur = adjusted[i]

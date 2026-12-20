@@ -201,6 +201,242 @@ def project_world_point_to_image(
     return u, v, fwd
 
 
+def pixel_to_world_ray(
+    u: float,
+    v: float,
+    cam_pose: tuple[float, float, float, float, float],
+    intrinsics: tuple[float, float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Invert `project_world_point_to_image` to obtain `(origin_xyz, unit_dir_xyz)` in world coords."""
+    cx_w, cy_w, cz_w, cam_yaw, cam_pitch = cam_pose
+    fx, fy, cx, cy = intrinsics
+
+    fwd_p = 1.0
+    left = (cx - float(u)) / max(abs(float(fx)), 1e-6)
+    up_p = (cy - float(v)) / max(abs(float(fy)), 1e-6)
+
+    if abs(cam_pitch) > 1e-4:
+        cp = math.cos(cam_pitch)
+        sp = math.sin(cam_pitch)
+        fwd = fwd_p * cp - up_p * sp
+        up = fwd_p * sp + up_p * cp
+    else:
+        fwd = fwd_p
+        up = up_p
+
+    cyaw = math.cos(cam_yaw)
+    syaw = math.sin(cam_yaw)
+    dx = fwd * cyaw - left * syaw
+    dy = fwd * syaw + left * cyaw
+    dz = up
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if norm < 1e-9:
+        return (cx_w, cy_w, cz_w), (cyaw, syaw, 0.0)
+    inv_n = 1.0 / norm
+    return (cx_w, cy_w, cz_w), (dx * inv_n, dy * inv_n, dz * inv_n)
+
+
+def project_pixel_to_world_plane(
+    u: float,
+    v: float,
+    cam_pose: tuple[float, float, float, float, float],
+    intrinsics: tuple[float, float, float, float],
+    z_plane: float = 0.0,
+    max_range_m: float = 40.0,
+) -> tuple[float, float, float] | None:
+    """Intersect a camera pixel ray with horizontal plane `z = z_plane`."""
+    origin, dir_u = pixel_to_world_ray(u, v, cam_pose, intrinsics)
+    dz = dir_u[2]
+    if abs(dz) < 1e-5:
+        return None
+    t = (float(z_plane) - origin[2]) / dz
+    if t < 0.5 or t > float(max_range_m):
+        return None
+    wx = origin[0] + t * dir_u[0]
+    wy = origin[1] + t * dir_u[1]
+    return wx, wy, float(z_plane)
+
+
+def triangulate_rays_2d(
+    rays: Sequence[tuple[Sequence[float], Sequence[float], float]],
+    min_parallax_deg: float = 5.0,
+    max_rms_m: float = 1.8,
+) -> tuple[float, float, float] | None:
+    """Weighted least-squares 2D horizontal ray triangulation `(wx, wy, rms_err_m)`.
+
+    Each element is `(origin_xy_or_xyz, dir_xy_or_xyz, weight)`. Immune to unknown target Z height.
+    """
+    valid: list[tuple[float, float, float, float, float]] = []
+    for origin, direction, weight in rays:
+        w = float(weight)
+        if w <= 0.0 or len(origin) < 2 or len(direction) < 2:
+            continue
+        dx, dy = float(direction[0]), float(direction[1])
+        hnorm = math.hypot(dx, dy)
+        if hnorm < 1e-4:
+            continue
+        valid.append((float(origin[0]), float(origin[1]), dx / hnorm, dy / hnorm, w))
+
+    if len(valid) < 2:
+        return None
+
+    # Require sufficient angular parallax across observations
+    min_cos = math.cos(math.radians(max(0.5, float(min_parallax_deg))))
+    has_parallax = False
+    for i in range(len(valid)):
+        _, _, dx1, dy1, _ = valid[i]
+        for j in range(i + 1, len(valid)):
+            _, _, dx2, dy2, _ = valid[j]
+            if dx1 * dx2 + dy1 * dy2 <= min_cos:
+                has_parallax = True
+                break
+        if has_parallax:
+            break
+    if not has_parallax:
+        return None
+
+    m00 = m01 = m11 = b0 = b1 = 0.0
+    w_sum = 0.0
+    for ox, oy, dx, dy, w in valid:
+        # Projection matrix P_perp = I - d d^T = [[1 - dx^2, -dx*dy], [-dx*dy, 1 - dy^2]]
+        p00 = 1.0 - dx * dx
+        p01 = -dx * dy
+        p11 = 1.0 - dy * dy
+        m00 += w * p00
+        m01 += w * p01
+        m11 += w * p11
+        b0 += w * (p00 * ox + p01 * oy)
+        b1 += w * (p01 * ox + p11 * oy)
+        w_sum += w
+
+    det = m00 * m11 - m01 * m01
+    if abs(det) < 1e-6 or w_sum <= 1e-9:
+        return None
+
+    px = (m11 * b0 - m01 * b1) / det
+    py = (-m01 * b0 + m00 * b1) / det
+
+    fwd_ok = 0
+    err_sq_sum = 0.0
+    for ox, oy, dx, dy, w in valid:
+        rx, ry = px - ox, py - oy
+        along = rx * dx + ry * dy
+        if along > 0.3:
+            fwd_ok += 1
+        perp = rx * dy - ry * dx
+        err_sq_sum += w * (perp * perp)
+
+    if fwd_ok * 2 < len(valid):
+        return None
+    rms = math.sqrt(err_sq_sum / w_sum)
+    if rms > float(max_rms_m):
+        return None
+    return px, py, rms
+
+
+def triangulate_rays_3d(
+    rays: Sequence[tuple[Sequence[float], Sequence[float], float]],
+    min_parallax_deg: float = 5.0,
+    max_rms_m: float = 2.0,
+) -> tuple[float, float, float, float] | None:
+    """Weighted least-squares 3D ray intersection `(wx, wy, wz, rms_err_m)`."""
+    valid: list[tuple[np.ndarray, np.ndarray, float]] = []
+    for origin, direction, weight in rays:
+        w = float(weight)
+        if w <= 0.0 or len(origin) < 3 or len(direction) < 3:
+            continue
+        o = np.array([float(origin[0]), float(origin[1]), float(origin[2])], dtype=np.float64)
+        d = np.array([float(direction[0]), float(direction[1]), float(direction[2])], dtype=np.float64)
+        norm = float(np.linalg.norm(d))
+        if norm < 1e-6:
+            continue
+        valid.append((o, d / norm, w))
+
+    if len(valid) < 2:
+        return None
+
+    min_cos = math.cos(math.radians(max(0.5, float(min_parallax_deg))))
+    has_parallax = False
+    for i in range(len(valid)):
+        for j in range(i + 1, len(valid)):
+            if float(np.dot(valid[i][1], valid[j][1])) <= min_cos:
+                has_parallax = True
+                break
+        if has_parallax:
+            break
+    if not has_parallax:
+        return None
+
+    eye3 = np.eye(3, dtype=np.float64)
+    mat = np.zeros((3, 3), dtype=np.float64)
+    rhs = np.zeros(3, dtype=np.float64)
+    w_sum = 0.0
+    for o, d, w in valid:
+        proj = eye3 - np.outer(d, d)
+        mat += w * proj
+        rhs += w * (proj @ o)
+        w_sum += w
+
+    if abs(float(np.linalg.det(mat))) < 1e-6 or w_sum <= 1e-9:
+        return None
+    pt = np.linalg.solve(mat, rhs)
+
+    fwd_ok = 0
+    err_sq_sum = 0.0
+    for o, d, w in valid:
+        diff = pt - o
+        along = float(np.dot(diff, d))
+        if along > 0.3:
+            fwd_ok += 1
+        perp = diff - along * d
+        err_sq_sum += w * float(np.dot(perp, perp))
+
+    if fwd_ok * 2 < len(valid):
+        return None
+    rms = math.sqrt(err_sq_sum / w_sum)
+    if rms > float(max_rms_m):
+        return None
+    return float(pt[0]), float(pt[1]), float(pt[2]), rms
+
+
+def resolve_all_camera_poses(
+    cam_infos: Sequence[Any],
+    frames: Sequence[Any],
+    ego_x: float,
+    ego_y: float,
+    ego_z: float,
+    ego_yaw_rad: float,
+) -> dict[str, tuple[tuple[float, float, float, float, float], tuple[float, float, float, float]]]:
+    """Resolve `(cam_pose, intrinsics)` for every active camera frame."""
+    cam_info_map: dict[str, Any] = {str(getattr(c, "id", "")): c for c in cam_infos}
+    ori_is_world = _infer_cameras_use_world_ori(cam_infos, ego_yaw_rad)
+    resolved: dict[str, tuple[tuple[float, float, float, float, float], tuple[float, float, float, float]]] = {}
+    for f in frames:
+        img = getattr(f, "frame", None)
+        if img is None or getattr(img, "size", 0) == 0:
+            continue
+        cid = str(getattr(f, "id", ""))
+        h, w = img.shape[:2]
+        cam_info = cam_info_map.get(cid)
+        if cam_info is None:
+            class _DefaultCam:
+                id = cid
+                position = None
+                orientation = None
+                fov = 65.0
+                intrinsic_matrix: list[float] = []
+                image_width = w
+                image_height = h
+
+            cam_info = _DefaultCam()
+        cam_pose = resolve_camera_world_pose(
+            cam_info, ego_x, ego_y, ego_z, ego_yaw_rad, ori_is_world=ori_is_world
+        )
+        intrinsics = _camera_intrinsics(cam_info, w, h)
+        resolved[cid] = (cam_pose, intrinsics)
+    return resolved
+
+
 def _obstacle_3d_corners(obs: Any) -> list[tuple[float, float, float]]:
     ox = float(getattr(obs, "pos_x", 0.0))
     oy = float(getattr(obs, "pos_y", 0.0))

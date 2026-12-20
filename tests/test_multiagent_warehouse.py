@@ -427,6 +427,25 @@ class _MockWarehouseEnv:
 
 
 class TestWarehouseLogisticsDigitalTwin(unittest.TestCase):
+    def test_signal_reassignment_to_mobile_patrol(self) -> None:
+        env = _MockWarehouseEnv(level="v2")
+        env.verified_signals.append("Signal_A")
+        env.signals_pos["Signal_B"] = (-85., -200.)
+        env.veh["Sig_1"][:2] = [-80.35, -203.34]
+        env.veh["Sig_2"][:2] = [-210., -90.]
+        coord = WarehouseLogisticsCoordinator(cruise_speed_kmh=40.)
+        coord.on_start(env, env.static_data, env.get_task())
+        coord.fleet.vehicles["Sig_1"].stuck_duration_s = 11.
+        states = env.get_states()
+        observations = {v: env.get_observation(v) for v in states}
+        # The live map reveals the location at 30 m but the key only within 3 m.
+        observations["Sig_1"].visible_objects[:] = [
+            ScenarioObservedTaskObject(object_id="Signal_B", object_type="signal", state="ready",
+                                       distance_m=5.7, position=Vector3(-85., -200., 0.), hint="")
+        ]
+        coord.step(env, env.get_task_state(), states, observations, 0.067, 430.)
+        self.assertEqual(coord.fleet.vehicles["Sig_2"]._last_goal_xy, (-85., -200.))
+
     def _run_level(self, level: str) -> None:
         env = _MockWarehouseEnv(level=level)
         coord = WarehouseLogisticsCoordinator(cruise_speed_kmh=40.0)
@@ -1036,6 +1055,369 @@ class TestWarehouseV2V3Fixes(unittest.TestCase):
         ticks = MultiAgentRunner(_DummyCoord(), api=_EndedAPI(), target_hz=20.0).run()  # type: ignore[arg-type]
         self.assertEqual(calls["set_controls"], 1, "Runner must break immediately on 'Mission has ended'!")
         self.assertEqual(ticks, 0)
+
+    def test_complete_map_search_finds_hidden_signal_b_no_fake_covering(self) -> None:
+        """Bug 3: 15m/14m coverage has zero blind spots, excludes static obstacles, never fake-covers timed-out pts, and preserves Tier-1 coverage."""
+        roads = []
+        idx = 0
+        for gx in range(-120, 40, 40):
+            for gy in range(-160, 40, 40):
+                roads.append(_make_road(f"Rh_{idx}", float(gx), float(gy), float(gx + 40), float(gy)))
+                roads.append(_make_road(f"Rv_{idx}", float(gx), float(gy), float(gx), float(gy + 40)))
+                idx += 1
+
+        cone = StaticObjectInfo(
+            id="cone_test", category="cone", display_name="cone",
+            position=Vector3(-100.0, -120.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0),
+            length_m=2.3, width_m=2.0, height_m=0.8,
+        )
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id="S_stuck", display_name="S1", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0),
+            ScenarioVehicleInfo(vehicle_id="S_free", display_name="S2", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0),
+        ]
+        sd = MultiVehicleSceneStaticData(
+            coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=[cone], traffic_signal_approaches=[]
+        )
+        shared = [
+            ScenarioSharedTaskObject(object_id="sig_a", object_type="signal", state="verified", position=None),
+            ScenarioSharedTaskObject(object_id="sig_b", object_type="signal", state="ready", position=None),
+            ScenarioSharedTaskObject(object_id="sig_c", object_type="signal", state="locked", position=None),
+        ]
+        td = ScenarioTaskDefinition(
+            scenario_id="v3", scenario_name="v3", api_version="0.1.3", problem_type="multi_vehicle_coordination",
+            instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+            vehicles=vehicles, shared_task_objects=shared,
+        )
+        coord = WarehouseLogisticsCoordinator()
+        coord.on_start(None, sd, td)  # type: ignore[arg-type]
+
+        # 1. No search point placed directly on top of static cone!
+        for px, py in coord._global_search_pts:
+            self.assertGreaterEqual(math.hypot(px - (-100.0), py - (-120.0)), 4.0, "Search waypoint placed on top of static cone!")
+
+        # 2. Simulate S_stuck sitting completely motionless for 90s: it must NEVER falsely add its unreachable target to _ever_covered_idx!
+        claimed: list[tuple[float, float]] = []
+        p_init = coord._pick_partitioned_search_target("S_stuck", (-120.0, -160.0), claimed, dt=0.05, elapsed_s=0.0)
+        self.assertIsNotNone(p_init)
+        stuck_idx = coord._veh_search_idx["S_stuck"]
+        coord._veh_stationary_s["S_stuck"] = 25.0
+        for step_k in range(1, 100):
+            coord._pick_partitioned_search_target("S_stuck", (-120.0, -160.0), [], dt=1.0, elapsed_s=float(step_k))
+        self.assertNotIn(
+            stuck_idx, coord._ever_covered_idx, "Timed-out/stalled vehicle MUST NOT falsely mark unvisited point covered!"
+        )
+        self.assertNotIn(
+            stuck_idx, coord._covered_search_idx, "Timed-out/stalled vehicle MUST NOT falsely mark point phase-covered!"
+        )
+
+        # 3. Tier-1 coverage (_ever_covered_idx) forces S_free north once south half is visited, and is preserved across signal advance!
+        south_indices = [i for i, (_, py) in enumerate(coord._global_search_pts) if py < -40.0]
+        coord._ever_covered_idx.update(south_indices)
+        coord._covered_search_idx.update(south_indices)
+        # Advance active signal (simulating A -> B): Tier-1 memory MUST remain intact!
+        coord._last_active_signal_id = "sig_a"
+        states = {
+            "S_stuck": ScenarioVehicleState(
+                vehicle_id="S_stuck", state="Parked",
+                pose=PoseGnss(posX=-120.0, posY=-160.0, posZ=0.0, velX=0.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=0.0, control=VehicleControl(gear=GearMode.PARKING),
+            ),
+            "S_free": ScenarioVehicleState(
+                vehicle_id="S_free", state="Moving",
+                pose=PoseGnss(posX=-40.0, posY=-120.0, posZ=0.0, velX=4.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=270.0),
+                speed_mps=4.0, control=VehicleControl(gear=GearMode.DRIVE),
+            ),
+        }
+        obs = {
+            vid: ScenarioObservation(vehicle_id=vid, position=Vector3(st.pose.pos_x, st.pose.pos_y, 0.0), shared_task_objects=shared, verified_signal_count=1, total_signal_count=3)
+            for vid, st in states.items()
+        }
+        ts = ScenarioTaskState(phase="Signals", instance_seed=0, shared_task_objects=shared, verified_signal_count=1, total_signal_count=3)
+        coord.step(None, ts, states, obs, 0.05, 100.0)  # type: ignore[arg-type]
+        self.assertGreaterEqual(len(coord._ever_covered_idx), len(south_indices), "Signal advance must preserve Tier-1 ever-visited cells!")
+        assert coord.fleet is not None
+        free_goal = coord.fleet.vehicles["S_free"]._last_goal_xy
+        self.assertIsNotNone(free_goal)
+        assert free_goal is not None
+        self.assertGreaterEqual(free_goal[1], -40.0, f"S_free looped back into already-visited south half instead of sweeping north! goal={free_goal}")
+
+    def test_sdk013_roundabout_arm_inference_on_large_map(self) -> None:
+        """Bug 4: On SDK 0.1.3 (`junction_arms=[]`) large maps (>30 roads), infer real N/S/E/W arms instead of diagonal off-road points."""
+        rx, ry = -83.3, -129.3
+        r_sl = 28.0
+        roads = [
+            # 4 inbound arms pointing radially inward toward (rx, ry)
+            _make_road("R_in_W", rx - 60.0, ry - 2.0, rx - r_sl, ry - 2.0, stop_line=[Vector2(rx - r_sl, ry - 4.0), Vector2(rx - r_sl, ry)]),
+            _make_road("R_in_E", rx + 60.0, ry + 2.0, rx + r_sl, ry + 2.0, stop_line=[Vector2(rx + r_sl, ry), Vector2(rx + r_sl, ry + 4.0)]),
+            _make_road("R_in_N", rx - 2.0, ry + 60.0, rx - 2.0, ry + r_sl, stop_line=[Vector2(rx - 4.0, ry + r_sl), Vector2(rx, ry + r_sl)]),
+            _make_road("R_in_S", rx + 2.0, ry - 60.0, rx + 2.0, ry - r_sl, stop_line=[Vector2(rx, ry - r_sl), Vector2(rx + 4.0, ry - r_sl)]),
+            # 4 exit arms pointing radially outward from (rx, ry)
+            _make_road("R_out_E", rx + r_sl, ry - 2.0, rx + 65.0, ry - 2.0),
+            _make_road("R_out_W", rx - r_sl, ry + 2.0, rx - 65.0, ry + 2.0),
+            _make_road("R_out_S", rx - 2.0, ry - r_sl, rx - 2.0, ry - 65.0),
+            _make_road("R_out_N", rx + 2.0, ry + r_sl, rx + 2.0, ry + 65.0),
+            # Ring roads inside roundabout
+            _make_road("R_roundabout_1", rx - r_sl, ry - 2.0, rx + r_sl, ry - 2.0),
+            _make_road("R_roundabout_2", rx + r_sl, ry + 2.0, rx - r_sl, ry + 2.0),
+        ]
+        # Pad map to > 30 roads so large-map arm inference activates
+        for k in range(25):
+            roads.append(_make_road(f"R_pad_{k}", -200.0 + k * 10.0, 50.0, -190.0 + k * 10.0, 50.0))
+
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id="Truck_1", display_name="T1", role="Cargo", length_m=4.66, width_m=1.81, height_m=1.68, maximum_speed_mps=27.8),
+            ScenarioVehicleInfo(vehicle_id="Truck_2", display_name="T2", role="Cargo", length_m=4.66, width_m=1.81, height_m=1.68, maximum_speed_mps=27.8),
+            ScenarioVehicleInfo(vehicle_id="Patrol_1", display_name="P1", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0),
+        ]
+        rb_shared = ScenarioSharedTaskObject(object_id="rb_0", object_type="intersection", state="locked", position=Vector3(rx, ry, 0.0))
+        sd = MultiVehicleSceneStaticData(coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=[], traffic_signal_approaches=[])
+        td = ScenarioTaskDefinition(
+            scenario_id="v3", scenario_name="v3", api_version="0.1.3", problem_type="multi_vehicle_coordination",
+            instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+            vehicles=vehicles, shared_task_objects=[rb_shared],
+        )
+        coord = WarehouseLogisticsCoordinator()
+        coord.on_start(None, sd, td)  # type: ignore[arg-type]
+
+        self.assertEqual(len(coord._parsed_arms), 4, f"Expected 4 inferred N/S/E/W arms on SDK 0.1.3! Got {len(coord._parsed_arms)}")
+        for arm in coord._parsed_arms:
+            # Entry stage point must lie strictly behind stop line by >= 0.5*truck_len + 2.5m
+            behind = (arm.stop_line_mid[0] - arm.entry_stage_xy[0]) * arm.inbound_dir[0] + (arm.stop_line_mid[1] - arm.entry_stage_xy[1]) * arm.inbound_dir[1]
+            self.assertGreaterEqual(behind, 4.5, f"Arm {arm.arm} entry_stage_xy too close to stop line: behind={behind:.2f}m")
+        # Two trucks at diagonal positions get distinct real on-road arms (never diagonal building lots!)
+        en1, ex1 = coord._compute_roundabout_entry_exit("Truck_1", (rx - 80.0, ry - 80.0), {})
+        en2, ex2 = coord._compute_roundabout_entry_exit("Truck_2", (rx - 75.0, ry - 75.0), {})
+        self.assertNotEqual(coord._truck_arm["Truck_1"].arm, coord._truck_arm["Truck_2"].arm, "Two trucks should pick different entry arms!")
+        self.assertGreater(math.hypot(ex1[0] - rx, ex1[1] - ry), r_sl + 5.0)
+        self.assertGreater(math.hypot(ex2[0] - rx, ex2[1] - ry), r_sl + 5.0)
+
+    def test_anti_freeze_trailing_cone_hold_deadlock_and_stationary_peer_braking(self) -> None:
+        """Bug 2: Eliminates trailing-cone Catch-22 (kzbh7), ds in (2.2, 3.63] HOLD freeze (0ka99/1acyo/rt5pw), and rear-ending stationary peers."""
+        from multiagent import DynamicRoadGraph, FleetMotionController, VehicleGoal
+
+        # Case A: Trailing cone Catch-22 (exact kzbh7 geometry: cone 0.98m behind-left of car!)
+        road_a = _make_road("R_a", -246.0, 53.0, -230.0, 25.0)
+        v_a = ScenarioVehicleInfo(vehicle_id="kzbh7", display_name="C1", role="Cargo", length_m=4.66, width_m=1.81, height_m=1.68, maximum_speed_mps=27.8)
+        cone_a = StaticObjectInfo(
+            id="el_mwrt0ysqophfb", category="cone", display_name="",
+            position=Vector3(-245.0, 51.7, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0),
+            length_m=2.3, width_m=2.0, height_m=0.8,
+        )
+        sd_a = MultiVehicleSceneStaticData(coordinate_system="world", roads=[road_a], vehicles=[v_a], static_objects=[cone_a], traffic_signal_approaches=[])
+        rg_a = DynamicRoadGraph([road_a])
+        fleet_a = FleetMotionController(sd_a, rg_a, default_speed_mps=10.0)
+        st_a = {
+            "kzbh7": ScenarioVehicleState(
+                vehicle_id="kzbh7", state="Moving",
+                pose=PoseGnss(posX=-244.74, posY=50.75, posZ=0.0, velX=0.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=59.9),
+                speed_mps=0.0, control=VehicleControl(gear=GearMode.DRIVE),
+            )
+        }
+        obs_a = {"kzbh7": ScenarioObservation(vehicle_id="kzbh7", position=Vector3(-244.74, 50.75, 0.0))}
+        goal_a = {"kzbh7": VehicleGoal(goal_xy=(-231.0, 27.0), stop_at_goal=False, speed_limit_mps=10.0)}
+        ctrl_a = fleet_a.compute_controls(st_a, obs_a, goal_a, 0.05)["kzbh7"]
+        self.assertEqual(ctrl_a.gear, GearMode.DRIVE, f"Trailing cone behind car MUST NOT trap car in PARKING! Got {ctrl_a}")
+        self.assertGreater(ctrl_a.throttle, 0.0, f"Car must drive forward away from trailing cone! Got {ctrl_a}")
+
+        # Case B: Static/parked obstacle at ds=3.0m (inside old (2.2, 3.63] HOLD black hole!) MUST trigger reverse escape within 4s!
+        road_b = _make_road("R_b", 0.0, 0.0, 80.0, 0.0)
+        v_b = ScenarioVehicleInfo(vehicle_id="p0ka99", display_name="P3", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0)
+        # Full-road blocker 5.5m ahead (front bumper at 2.425m -> gap=3.07m -> ds=3.0m hits it!)
+        blocker = StaticObjectInfo(
+            id="npc_block", category="car", display_name="parked_npc",
+            position=Vector3(16.0, 0.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0),
+            length_m=4.5, width_m=4.2, height_m=1.6,
+        )
+        sd_b = MultiVehicleSceneStaticData(coordinate_system="world", roads=[road_b], vehicles=[v_b], static_objects=[blocker], traffic_signal_approaches=[])
+        rg_b = DynamicRoadGraph([road_b])
+        fleet_b = FleetMotionController(sd_b, rg_b, default_speed_mps=10.0)
+        st_b = {
+            "p0ka99": ScenarioVehicleState(
+                vehicle_id="p0ka99", state="Moving",
+                pose=PoseGnss(posX=8.5, posY=0.0, posZ=0.0, velX=0.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=0.0, control=VehicleControl(gear=GearMode.PARKING),
+            )
+        }
+        obs_b = {"p0ka99": ScenarioObservation(vehicle_id="p0ka99", position=Vector3(8.5, 0.0, 0.0))}
+        goal_b = {"p0ka99": VehicleGoal(goal_xy=(70.0, 0.0), stop_at_goal=False, speed_limit_mps=10.0)}
+        ever_reversed = False
+        for _ in range(90):  # 4.5s
+            vc = fleet_b.compute_controls(st_b, obs_b, goal_b, 0.05)["p0ka99"]
+            if vc.gear == GearMode.REVERSE:
+                ever_reversed = True
+                break
+        self.assertTrue(ever_reversed, "Vehicle stopped 3m before blocker in HOLD black hole MUST trigger reverse escape (never freeze 512s)!")
+
+        # Case C: Higher-lex-priority car ("A_behind" < "Z_front") approaching stationary peer at 11m MUST brake cleanly!
+        v_back = ScenarioVehicleInfo(vehicle_id="A_behind", display_name="P1", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0)
+        v_front = ScenarioVehicleInfo(vehicle_id="Z_front", display_name="P3", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0)
+        sd_c = MultiVehicleSceneStaticData(coordinate_system="world", roads=[road_b], vehicles=[v_back, v_front], static_objects=[], traffic_signal_approaches=[])
+        fleet_c = FleetMotionController(sd_c, rg_b, default_speed_mps=10.0)
+        st_c = {
+            "A_behind": ScenarioVehicleState(
+                vehicle_id="A_behind", state="Moving",
+                pose=PoseGnss(posX=10.0, posY=0.0, posZ=0.0, velX=4.5, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=4.5, control=VehicleControl(gear=GearMode.DRIVE),
+            ),
+            "Z_front": ScenarioVehicleState(
+                vehicle_id="Z_front", state="Parked",
+                pose=PoseGnss(posX=22.0, posY=0.0, posZ=0.0, velX=0.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=0.0, control=VehicleControl(gear=GearMode.PARKING),
+            ),
+        }
+        obs_c = {vid: ScenarioObservation(vehicle_id=vid, position=Vector3(s.pose.pos_x, s.pose.pos_y, 0.0)) for vid, s in st_c.items()}
+        goals_c = {
+            "A_behind": VehicleGoal(goal_xy=(70.0, 0.0), stop_at_goal=False, speed_limit_mps=10.0, priority=6),
+            "Z_front": VehicleGoal(goal_xy=(70.0, 0.0), stop_at_goal=False, speed_limit_mps=10.0, priority=6),
+        }
+        ctrl_back = fleet_c.compute_controls(st_c, obs_c, goals_c, 0.05)["A_behind"]
+        self.assertGreater(ctrl_back.brake, 0.0, f"Higher-priority trailing car MUST brake for stationary peer 12m ahead! Got {ctrl_back}")
+
+    def test_narrow_gate_ob_axis_narrow_and_crossroad_border_clearance(self) -> None:
+        """Bug 4: 8m guardrail ob_axis_narrow shifts cleanly into open 5.7m east corridor; perpendicular crossroad borders do not block ob_gate_e offset."""
+        from core import OBB2D, obb_distance
+        from multiagent.road_graph import DynamicRoadGraph, apply_narrow_gate_offsets_with_zones
+
+        # Case A: Exact V3 14m 4-lane axis corridor (y in [-136.3, -122.3]) with ob_axis_narrow at (-191.7, -126.7), size=(1.8, 8.0)
+        xs = [-150.0 - 2.0 * i for i in range(45)]  # x = -150 -> -238 (Westbound, yaw=pi)
+        wb_pts = [Vector2(x, -124.9) for x in xs]
+        lb_mid = BorderInfo(borderType=LineType.MIDDLE_LINE, pathPoint=[Vector2(x, -129.3) for x in xs])
+        rb_outer = BorderInfo(borderType=LineType.SIDE_LINE, pathPoint=[Vector2(x, -122.3) for x in xs])
+        eb_pts = [Vector2(x, -133.5) for x in reversed(xs)]
+        eb_outer = BorderInfo(borderType=LineType.SIDE_LINE, pathPoint=[Vector2(x, -136.3) for x in reversed(xs)])
+        eb_mid = BorderInfo(borderType=LineType.MIDDLE_LINE, pathPoint=[Vector2(x, -129.3) for x in reversed(xs)])
+        rd_wb = RoadInfo(
+            id="R_axis_W", beginPos=Vector3(-150.0, -124.9, 0.0), endPos=Vector3(-238.0, -124.9, 0.0),
+            drivingType=DrivingType.MOTOR_VEHICLE_ALLOWED, trafficSign=TrafficSignType.NO_SIGN,
+            stopLine=[], predecessor=[], successor=[],
+            laneData=[LaneInfo(id="L_wb", LeftBorder=lb_mid, RightBorder=rb_outer, leftLane="", rightLane="", width=7.0, pathPoint=wb_pts)],
+        )
+        rd_eb = RoadInfo(
+            id="R_axis_E", beginPos=Vector3(-238.0, -133.5, 0.0), endPos=Vector3(-150.0, -133.5, 0.0),
+            drivingType=DrivingType.MOTOR_VEHICLE_ALLOWED, trafficSign=TrafficSignType.NO_SIGN,
+            stopLine=[], predecessor=[], successor=[],
+            laneData=[LaneInfo(id="L_eb", LeftBorder=eb_mid, RightBorder=eb_outer, leftLane="", rightLane="", width=7.0, pathPoint=eb_pts)],
+        )
+        rg = DynamicRoadGraph([rd_wb, rd_eb])
+        base_path, _ = rg.plan_route((-155.0, -124.9), (-230.0, -124.9), start_yaw=math.pi)
+        guardrail = OBB2D(cx=-191.7, cy=-126.7, yaw=0.0, length=1.8, width=8.0)
+        shifted, ranges = apply_narrow_gate_offsets_with_zones(
+            base_path, [guardrail], ego_width_m=1.81, hard_borders=rg.hard_borders, border_margin_m=0.22, max_shift_m=3.2, road_graph=rg
+        )
+        self.assertGreater(len(ranges), 0)
+        # At x = -191.7, shifted path must lie inside open corridor y in [-135.2, -131.8] with positive clearance from guardrail!
+        proj = shifted.project(-191.7, -133.5)
+        px, py, _, ph, _, _ = shifted.sample_at_s(proj.s)
+        self.assertLess(py, -131.6, f"Path failed to clear ob_axis_narrow into south corridor! py={py:.2f}")
+        self.assertGreater(py, -135.2, f"Path crossed outer south SIDE_LINE (-136.3)! py={py:.2f}")
+        car_obb = OBB2D(cx=px, cy=py, yaw=ph, length=4.66, width=1.81)
+        self.assertGreater(obb_distance(car_obb, guardrail), 0.30, f"Car collided/clipped ob_axis_narrow at ({px:.2f},{py:.2f})!")
+
+        # Case B: ob_gate_e near perpendicular crossroad borders MUST still offset cleanly around the 2.3x2.0m barrier!
+        ys = [-120.0 - 2.0 * i for i in range(30)]  # y = -120 -> -178 (Southbound)
+        sb_pts = [Vector2(-165.0, y) for y in ys]
+        sb_lb = BorderInfo(borderType=LineType.DASH_LINE, pathPoint=[Vector2(-163.3, y) for y in ys])
+        sb_rb = BorderInfo(borderType=LineType.SIDE_LINE, pathPoint=[Vector2(-166.7, y) for y in ys])
+        nb_pts = [Vector2(-161.6, y) for y in reversed(ys)]
+        nb_lb = BorderInfo(borderType=LineType.DASH_LINE, pathPoint=[Vector2(-163.3, y) for y in reversed(ys)])
+        nb_rb = BorderInfo(borderType=LineType.SIDE_LINE, pathPoint=[Vector2(-159.9, y) for y in reversed(ys)])
+        # Perpendicular crossroad road 5m north of ob_gate_e!
+        cross_rd = _make_road("R_cross", -185.0, -143.0, -145.0, -143.0)
+        rd_sb = RoadInfo(
+            id="R_sb", beginPos=Vector3(-165.0, -120.0, 0.0), endPos=Vector3(-165.0, -178.0, 0.0),
+            drivingType=DrivingType.MOTOR_VEHICLE_ALLOWED, trafficSign=TrafficSignType.NO_SIGN,
+            stopLine=[], predecessor=[], successor=[],
+            laneData=[LaneInfo(id="L_sb", LeftBorder=sb_lb, RightBorder=sb_rb, leftLane="", rightLane="", width=3.4, pathPoint=sb_pts)],
+        )
+        rd_nb = RoadInfo(
+            id="R_nb", beginPos=Vector3(-161.6, -178.0, 0.0), endPos=Vector3(-161.6, -120.0, 0.0),
+            drivingType=DrivingType.MOTOR_VEHICLE_ALLOWED, trafficSign=TrafficSignType.NO_SIGN,
+            stopLine=[], predecessor=[], successor=[],
+            laneData=[LaneInfo(id="L_nb", LeftBorder=nb_lb, RightBorder=nb_rb, leftLane="", rightLane="", width=3.4, pathPoint=nb_pts)],
+        )
+        rg_b = DynamicRoadGraph([rd_sb, rd_nb, cross_rd])
+        bp_b, _ = rg_b.plan_route((-165.0, -122.0), (-165.0, -175.0), start_yaw=-math.pi * 0.5)
+        gate_e = OBB2D(cx=-165.1, cy=-147.8, yaw=0.0, length=2.3, width=2.0)
+        sh_b, _ = apply_narrow_gate_offsets_with_zones(
+            bp_b, [gate_e], ego_width_m=1.81, hard_borders=rg_b.hard_borders, border_margin_m=0.22, max_shift_m=3.2, road_graph=rg_b
+        )
+        # Check clearance at gate center AND 2.5m downstream (anti Pure-Pursuit corner-cutting plateau!)
+        for check_y in (-147.8, -150.3):
+            p_chk = sh_b.project(-162.0, check_y)
+            cx_p, cy_p, _, ph_p, _, _ = sh_b.sample_at_s(p_chk.s)
+            self.assertGreater(
+                obb_distance(OBB2D(cx=cx_p, cy=cy_p, yaw=ph_p, length=4.66, width=1.81), gate_e),
+                0.20,
+                f"Perpendicular crossroad border or short plateau caused ob_gate_e clip at y={check_y}: x={cx_p:.2f}!",
+            )
+
+    def test_benchmark_522_dense_roads_5_vehicles_under_10ms_per_tick(self) -> None:
+        """Bug 1: Realistic dense 522-road (2 lanes x 46 pts/lane, 1044 borders) x 5-vehicle tick must stay < 10 ms/tick!"""
+        import time
+        from core import OBB2D
+        from multiagent import DynamicRoadGraph, FleetMotionController, VehicleGoal
+
+        roads = []
+        approaches = []
+        signals = []
+        rid_idx = 0
+        for gx in range(-250, 80, 30):
+            for gy in range(-340, 110, 30):
+                for dx, dy in ((30.0, 0.0), (0.0, 30.0), (-30.0, 0.0), (0.0, -30.0)):
+                    if rid_idx >= 522:
+                        break
+                    L = math.hypot(dx, dy)
+                    n_p = 46
+                    nx, ny = -dy / L, dx / L
+                    lanes = []
+                    for li in range(2):
+                        off = (li - 0.5) * 3.5
+                        pts = [Vector2(gx + dx * i / (n_p - 1) + off * nx, gy + dy * i / (n_p - 1) + off * ny) for i in range(n_p)]
+                        lb = BorderInfo(borderType=LineType.SIDE_LINE if li == 1 else LineType.DASH_LINE, pathPoint=[Vector2(p.x + 1.75 * nx, p.y + 1.75 * ny) for p in pts])
+                        rb = BorderInfo(borderType=LineType.MIDDLE_LINE if li == 0 else LineType.DASH_LINE, pathPoint=[Vector2(p.x - 1.75 * nx, p.y - 1.75 * ny) for p in pts])
+                        lanes.append(LaneInfo(id=f"R{rid_idx}_L{li}", LeftBorder=lb, RightBorder=rb, leftLane="", rightLane="", width=3.5, pathPoint=pts))
+                    rd = RoadInfo(
+                        id=f"R{rid_idx}", beginPos=Vector3(float(gx), float(gy), 0.0), endPos=Vector3(float(gx + dx), float(gy + dy), 0.0),
+                        drivingType=DrivingType.MOTOR_VEHICLE_ALLOWED, trafficSign=TrafficSignType.NO_SIGN,
+                        stopLine=[Vector2(gx + dx - 1.5, gy + dy), Vector2(gx + dx + 1.5, gy + dy)],
+                        predecessor=[], successor=[], laneData=lanes,
+                    )
+                    roads.append(rd)
+                    if len(approaches) < 64:
+                        approaches.append(ScenarioTrafficSignalApproach(road_id=rd.id, approach_id=f"A{rid_idx}", signal_group="EW"))
+                        signals.append(ScenarioTrafficSignalState(road_id=rd.id, signal_group="EW", color="red" if rid_idx % 2 == 0 else "green", cycle_elapsed_seconds=5.0, seconds_until_change=8.0))
+                    rid_idx += 1
+
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id=f"V{i}", display_name=f"V{i}", role="Cargo" if i < 2 else "Patrol", length_m=4.8, width_m=1.9, height_m=1.7, maximum_speed_mps=28.0)
+            for i in range(5)
+        ]
+        static_objs = [
+            StaticObjectInfo(id=f"ob_{i}", category="cone", display_name="gate", position=Vector3(-200.0 + i * 10.0, -100.0 + (i % 5) * 30.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8)
+            for i in range(30)
+        ]
+        sd = MultiVehicleSceneStaticData(coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=static_objs, traffic_signal_approaches=approaches)
+        rg = DynamicRoadGraph(roads)
+        fleet = FleetMotionController(sd, rg, default_speed_mps=11.0)
+        forb = [OBB2D(-83.3, -291.7, 1.57, 36.5, 15.2), OBB2D(-83.3, -129.3, 0.0, 63.0, 63.0)]
+        states = {
+            f"V{i}": ScenarioVehicleState(
+                vehicle_id=f"V{i}", state="Moving",
+                pose=PoseGnss(posX=-200.0 + i * 50.0, posY=-200.0 + i * 50.0, posZ=0.0, velX=5.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=5.0, control=VehicleControl(throttle=0.15, gear=GearMode.DRIVE),
+            )
+            for i in range(5)
+        }
+        obs = {vid: ScenarioObservation(vehicle_id=vid, position=Vector3(st.pose.pos_x, st.pose.pos_y, 0.0), traffic_signals=signals) for vid, st in states.items()}
+        goals = {f"V{i}": VehicleGoal(goal_xy=(50.0 - i * 40.0, 80.0 - i * 60.0), speed_limit_mps=11.0, obey_traffic_lights=True, forbidden_zones=forb) for i in range(5)}
+        # Warmup replan tick
+        fleet.compute_controls(states, obs, goals, 0.05)
+        n_ticks = 40
+        t0 = time.perf_counter()
+        for _ in range(n_ticks):
+            fleet.compute_controls(states, obs, goals, 0.05)
+        avg_ms = (time.perf_counter() - t0) * 1000.0 / n_ticks
+        self.assertLess(avg_ms, 10.0, f"Dense 522-road x 5-vehicle compute_controls too slow: {avg_ms:.2f} ms/tick >= 10.0 ms!")
 
 
 if __name__ == "__main__":

@@ -16,11 +16,14 @@ import numpy as np
 from metacar import LaneInfo, LineType, RoadInfo
 
 from core import (
+    LaneMatch,
     OBB2D,
     ReferencePath,
     angle_diff,
     build_reference_path,
     clamp,
+    compute_cumulative_s,
+    is_border_crossable,
     metacar_ori_z_to_yaw,
     obb_distance,
     project_point_to_polyline,
@@ -47,6 +50,13 @@ class LaneNode:
     end_yaw: float
     length_m: float
     width_m: float
+    cum_s: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    left_border_pts: np.ndarray | None = None
+    left_border_cum_s: np.ndarray | None = None
+    right_border_pts: np.ndarray | None = None
+    right_border_cum_s: np.ndarray | None = None
+    left_crossable: bool = True
+    right_crossable: bool = True
 
 
 def _segments_intersect_2d(
@@ -146,7 +156,20 @@ class DynamicRoadGraph:
         self.nodes: dict[str, LaneNode] = {}
         self.road_to_nodes: dict[str, list[str]] = {}
         self.adj: dict[str, list[tuple[str, float, str]]] = {}  # u -> [(v, transition_cost, kind)]
-        self.hard_borders: list[np.ndarray] = extract_yellow_border_segments(self.roads)
+        self.hard_borders: list[np.ndarray] = []
+        self.hard_border_is_outer: list[bool] = []
+        self.hard_border_cum_s: list[np.ndarray] = []
+        for rd in self.roads:
+            for lane in rd.lanes or []:
+                for border in (lane.left_border, lane.right_border):
+                    if border is None or border.type not in _HARD_BORDER_TYPES:
+                        continue
+                    pts = border.path_points or []
+                    if len(pts) >= 2:
+                        arr = np.array([[float(p.x), float(p.y)] for p in pts], dtype=np.float64)
+                        self.hard_borders.append(arr)
+                        self.hard_border_is_outer.append(border.type != LineType.MIDDLE_LINE)
+                        self.hard_border_cum_s.append(compute_cumulative_s(arr))
         self.hard_border_aabbs: list[tuple[float, float, float, float]] = [
             _polyline_aabb(b) for b in self.hard_borders
         ]
@@ -221,6 +244,26 @@ class DynamicRoadGraph:
                 lid = str(lane.id)
                 key = f"{rid}:{lid}"
                 start_xy = (float(pts[0, 0]), float(pts[0, 1]))
+                cum_s = np.empty(len(pts), dtype=np.float64)
+                cum_s[0] = 0.0
+                np.cumsum(seg_lens, out=cum_s[1:])
+
+                lb_pts: np.ndarray | None = None
+                lb_cum_s: np.ndarray | None = None
+                if lane.left_border and lane.left_border.path_points and len(lane.left_border.path_points) >= 2:
+                    lb_pts = np.array(
+                        [[float(p.x), float(p.y)] for p in lane.left_border.path_points], dtype=np.float64
+                    )
+                    lb_cum_s = compute_cumulative_s(lb_pts)
+
+                rb_pts: np.ndarray | None = None
+                rb_cum_s: np.ndarray | None = None
+                if lane.right_border and lane.right_border.path_points and len(lane.right_border.path_points) >= 2:
+                    rb_pts = np.array(
+                        [[float(p.x), float(p.y)] for p in lane.right_border.path_points], dtype=np.float64
+                    )
+                    rb_cum_s = compute_cumulative_s(rb_pts)
+
                 self.nodes[key] = LaneNode(
                     key=key,
                     road_id=rid,
@@ -234,6 +277,13 @@ class DynamicRoadGraph:
                     end_yaw=e_yaw,
                     length_m=total_len,
                     width_m=max(float(lane.width or 3.5), 2.5),
+                    cum_s=cum_s,
+                    left_border_pts=lb_pts,
+                    left_border_cum_s=lb_cum_s,
+                    right_border_pts=rb_pts,
+                    right_border_cum_s=rb_cum_s,
+                    left_crossable=is_border_crossable(lane.left_border.type if lane.left_border else None),
+                    right_crossable=is_border_crossable(lane.right_border.type if lane.right_border else None),
                 )
                 self._node_aabbs[key] = aabb
                 ix0, ix1, iy0, iy1 = self._cell_range(*aabb)
@@ -399,6 +449,96 @@ class DynamicRoadGraph:
                     out.append(self.hard_borders[b_idx])
         return out
 
+    def query_hard_border_indices_in_aabb(
+        self, min_x: float, max_x: float, min_y: float, max_y: float
+    ) -> list[int]:
+        """Return deduplicated hard-border indices whose AABB overlaps the query box."""
+        if not self.hard_borders:
+            return []
+        ix0, ix1, iy0, iy1 = self._cell_range(min_x, max_x, min_y, max_y)
+        seen: set[int] = set()
+        out: list[int] = []
+        for cx in range(ix0, ix1 + 1):
+            for cy in range(iy0, iy1 + 1):
+                for b_idx in self._border_grid.get((cx, cy), ()):
+                    if b_idx in seen:
+                        continue
+                    seen.add(b_idx)
+                    bx0, bx1, by0, by1 = self.hard_border_aabbs[b_idx]
+                    if bx1 < min_x or bx0 > max_x or by1 < min_y or by0 > max_y:
+                        continue
+                    out.append(b_idx)
+        return out
+
+    def match_ego_to_lane(
+        self,
+        x: float,
+        y: float,
+        ego_yaw_rad: float | None = None,
+    ) -> LaneMatch | None:
+        """Spatial-indexed lane matcher using pre-cached numpy polylines (eliminates per-tick Vector2 copies)."""
+        if not self.nodes:
+            return None
+        best_node: LaneNode | None = None
+        best_proj = None
+        best_score = float("inf")
+        checked: set[str] = set()
+
+        def _scan(keys: Iterable[str]) -> None:
+            nonlocal best_node, best_proj, best_score
+            for key in keys:
+                if key in checked:
+                    continue
+                checked.add(key)
+                naabb = self._node_aabbs.get(key)
+                if naabb is not None and _point_to_aabb_dist(x, y, naabb) >= best_score:
+                    continue
+                node = self.nodes[key]
+                proj = project_point_to_polyline(x, y, node.points, cum_s=node.cum_s)
+                score = proj.distance
+                if ego_yaw_rad is not None:
+                    dh = abs(angle_diff(proj.heading, ego_yaw_rad))
+                    if dh > math.pi * 0.6:
+                        score += 10.0 + dh * 2.0
+                if score < best_score:
+                    best_score = score
+                    best_node = node
+                    best_proj = proj
+
+        if len(self.nodes) <= 48:
+            _scan(self.nodes.keys())
+        else:
+            for rad in (14.0, 32.0):
+                _scan(self.query_nodes_near(x, y, radius_m=rad))
+                if best_node is not None and best_score <= rad:
+                    break
+            if best_node is None:
+                _scan(self.nodes.keys())
+
+        if best_node is None or best_proj is None:
+            return None
+
+        half_w = 0.5 * max(best_node.width_m, 2.5)
+        dist_left = half_w - best_proj.d
+        dist_right = half_w + best_proj.d
+        if best_node.left_border_pts is not None:
+            dist_left = project_point_to_polyline(
+                x, y, best_node.left_border_pts, cum_s=best_node.left_border_cum_s
+            ).distance
+        if best_node.right_border_pts is not None:
+            dist_right = project_point_to_polyline(
+                x, y, best_node.right_border_pts, cum_s=best_node.right_border_cum_s
+            ).distance
+        return LaneMatch(
+            road=best_node.road,
+            lane=best_node.lane,
+            projection=best_proj,
+            left_crossable=best_node.left_crossable,
+            right_crossable=best_node.right_crossable,
+            dist_to_left_border=dist_left,
+            dist_to_right_border=dist_right,
+        )
+
     def chord_crosses_hard_border(self, p0: tuple[float, float], p1: tuple[float, float]) -> bool:
         """Spatial-indexed check whether straight chord `p0 -> p1` crosses any hard border."""
         if not self.hard_borders:
@@ -542,7 +682,7 @@ class DynamicRoadGraph:
                 node = self.nodes[key]
                 if node.road_id in b_roads or node.lane_id in b_lanes or key in b_lanes:
                     continue
-                proj = project_point_to_polyline(x, y, node.points)
+                proj = project_point_to_polyline(x, y, node.points, cum_s=node.cum_s)
                 if forbidden_zones and self._node_hits_forbidden(node, forbidden_zones):
                     if not allow_prefix_before_forbidden:
                         continue
@@ -605,12 +745,12 @@ class DynamicRoadGraph:
             node = self.nodes[key]
             if node.road_id in b_roads or node.lane_id in b_lanes or key in b_lanes:
                 continue
-            ps = project_point_to_polyline(start_xy[0], start_xy[1], node.points)
+            ps = project_point_to_polyline(start_xy[0], start_xy[1], node.points, cum_s=node.cum_s)
             if ps.distance > 4.5:
                 continue
             if start_yaw is not None and abs(angle_diff(ps.heading, start_yaw)) > math.radians(95.0):
                 continue
-            pg = project_point_to_polyline(goal_xy[0], goal_xy[1], node.points)
+            pg = project_point_to_polyline(goal_xy[0], goal_xy[1], node.points, cum_s=node.cum_s)
             if pg.distance > 4.5 or pg.s + 1.5 < ps.s:
                 continue
             if forbidden_zones and self._subpolyline_hits_forbidden(node.points, ps.s, pg.s, forbidden_zones):
@@ -664,7 +804,7 @@ class DynamicRoadGraph:
             for s_cost, sk, ps in starts:
                 extra_pen = 0.0
                 if s_cost > 2.5:
-                    proj_s = project_point_to_polyline(start_xy[0], start_xy[1], self.nodes[sk].points)
+                    proj_s = project_point_to_polyline(start_xy[0], start_xy[1], self.nodes[sk].points, cum_s=self.nodes[sk].cum_s)
                     p1x, p1y = proj_s.proj_x, proj_s.proj_y
                     for frac in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                         qx = start_xy[0] + frac * (p1x - start_xy[0])
@@ -694,7 +834,7 @@ class DynamicRoadGraph:
             if forbidden_zones and self._node_hits_forbidden(self.nodes[k], forbidden_zones):
                 partial_goal_only.add(k)
             if non_goal_forbidden and score > 2.5:
-                proj_g = project_point_to_polyline(goal_xy[0], goal_xy[1], self.nodes[k].points)
+                proj_g = project_point_to_polyline(goal_xy[0], goal_xy[1], self.nodes[k].points, cum_s=self.nodes[k].cum_s)
                 p0x, p0y = proj_g.proj_x, proj_g.proj_y
                 for frac in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                     qx = p0x + frac * (goal_xy[0] - p0x)
@@ -882,7 +1022,7 @@ class DynamicRoadGraph:
                     continue
                 if forbidden_zones and self._node_hits_forbidden(node, forbidden_zones):
                     continue
-                proj = project_point_to_polyline(x, y, node.points)
+                proj = project_point_to_polyline(x, y, node.points, cum_s=node.cum_s)
                 if proj.distance < best_d:
                     best_d = proj.distance
                     best_xy = (proj.proj_x, proj.proj_y)
@@ -976,84 +1116,132 @@ def apply_narrow_gate_offsets_with_zones(
         need_left = obs_left + half_ego
         need_right = obs_right - half_ego
 
-        left_limit = max_shift_m
-        right_limit = -max_shift_m
+        # Dynamically allow wider lateral shift for wide road-narrowing guardrails (e.g. 8m ob_axis_narrow on 14m road)
+        # while always staying clamped by parallel outer SIDE_LINE road boundaries.
+        eff_max_shift = max(max_shift_m, min(10.5, abs(obs_d) + lat_half + half_ego + 2.0))
+        left_limit = eff_max_shift
+        right_limit = -eff_max_shift
+        outer_left_limit = eff_max_shift
+        outer_right_limit = -eff_max_shift
+
         if road_graph is not None or hard_borders:
             p_idx = int(np.searchsorted(base_path.s, proj.s).clip(0, n - 1))
             px, py = float(base_path.points[p_idx, 0]), float(base_path.points[p_idx, 1])
             nx = -math.sin(ph)
             ny = math.cos(ph)
+            q_rad = max(10.5, eff_max_shift + 4.0)
             if road_graph is not None:
-                cand_borders = road_graph.query_hard_borders_in_aabb(px - 10.5, px + 10.5, py - 10.5, py + 10.5)
-                for bpts in cand_borders:
-                    bproj = project_point_to_polyline(px, py, bpts)
-                    if bproj.distance > 10.0:
+                cand_indices = road_graph.query_hard_border_indices_in_aabb(
+                    px - q_rad, px + q_rad, py - q_rad, py + q_rad
+                )
+                for b_idx in cand_indices:
+                    bpts = road_graph.hard_borders[b_idx]
+                    bproj = project_point_to_polyline(px, py, bpts, cum_s=road_graph.hard_border_cum_s[b_idx])
+                    if bproj.distance > q_rad:
+                        continue
+                    # Ignore perpendicular crossroad borders (only parallel borders constrain lateral road width!)
+                    hdg_diff = abs(angle_diff(bproj.heading, ph))
+                    if math.radians(38.0) < hdg_diff < math.radians(142.0):
                         continue
                     b_d = (bproj.proj_x - px) * nx + (bproj.proj_y - py) * ny
+                    if bproj.distance > abs(b_d) + 2.2:
+                        continue
+                    is_outer = road_graph.hard_border_is_outer[b_idx]
                     if b_d > 0.3:
-                        left_limit = min(left_limit, b_d - 0.5 * ego_width_m - border_margin_m)
+                        lim = b_d - 0.5 * ego_width_m - border_margin_m
+                        left_limit = min(left_limit, lim)
+                        if is_outer:
+                            outer_left_limit = min(outer_left_limit, lim)
                     elif b_d < -0.3:
-                        right_limit = max(right_limit, b_d + 0.5 * ego_width_m + border_margin_m)
+                        lim = b_d + 0.5 * ego_width_m + border_margin_m
+                        right_limit = max(right_limit, lim)
+                        if is_outer:
+                            outer_right_limit = max(outer_right_limit, lim)
             else:
                 assert local_border_aabbs is not None
                 for b_idx, bpts in enumerate(hard_borders):
                     bx0, bx1, by0, by1 = local_border_aabbs[b_idx]
-                    if bx1 < px - 10.5 or bx0 > px + 10.5 or by1 < py - 10.5 or by0 > py + 10.5:
+                    if bx1 < px - q_rad or bx0 > px + q_rad or by1 < py - q_rad or by0 > py + q_rad:
                         continue
                     bproj = project_point_to_polyline(px, py, bpts)
-                    if bproj.distance > 10.0:
+                    if bproj.distance > q_rad:
+                        continue
+                    hdg_diff = abs(angle_diff(bproj.heading, ph))
+                    if math.radians(38.0) < hdg_diff < math.radians(142.0):
                         continue
                     b_d = (bproj.proj_x - px) * nx + (bproj.proj_y - py) * ny
+                    if bproj.distance > abs(b_d) + 2.2:
+                        continue
                     if b_d > 0.3:
-                        left_limit = min(left_limit, b_d - 0.5 * ego_width_m - border_margin_m)
+                        lim = b_d - 0.5 * ego_width_m - border_margin_m
+                        left_limit = min(left_limit, lim)
+                        outer_left_limit = min(outer_left_limit, lim)
                     elif b_d < -0.3:
-                        right_limit = max(right_limit, b_d + 0.5 * ego_width_m + border_margin_m)
+                        lim = b_d + 0.5 * ego_width_m + border_margin_m
+                        right_limit = max(right_limit, lim)
+                        outer_right_limit = max(outer_right_limit, lim)
 
-        safe_lo = min(0.0, right_limit)
-        safe_hi = max(0.0, left_limit)
-        left_clear = left_limit - need_left
-        right_clear = need_right - right_limit
+        # Prefer strictly respecting ALL hard borders (including MIDDLE_LINE).
+        # ONLY if BOTH sides are physically impassable inside MIDDLE_LINE (e.g., 8m guardrail ob_axis_narrow
+        # or full-lane parked vehicle), fall back to outer SIDE_LINE road limits to avoid crashing!
+        strict_left_ok = left_limit > obs_left + 0.5 * ego_width_m + 0.08
+        strict_right_ok = right_limit < obs_right - 0.5 * ego_width_m - 0.08
+        eff_left_lim = left_limit
+        eff_right_lim = right_limit
+        if not strict_left_ok and not strict_right_ok:
+            if (
+                outer_left_limit > obs_left + 0.5 * ego_width_m + 0.08
+                or outer_right_limit < obs_right - 0.5 * ego_width_m - 0.08
+            ):
+                eff_left_lim = outer_left_limit
+                eff_right_lim = outer_right_limit
 
-        if left_clear >= right_clear and left_limit > obs_left + 0.5 * ego_width_m:
-            target_shift = clamp(0.5 * (obs_left + 0.5 * ego_width_m + left_limit), need_left, max(need_left, left_limit))
+        safe_lo = min(0.0, eff_right_lim)
+        safe_hi = max(0.0, eff_left_lim)
+        left_clear = eff_left_lim - need_left
+        right_clear = need_right - eff_right_lim
+
+        if left_clear >= right_clear and eff_left_lim > obs_left + 0.5 * ego_width_m:
+            target_shift = clamp(
+                0.5 * (obs_left + 0.5 * ego_width_m + eff_left_lim), need_left, max(need_left, eff_left_lim)
+            )
             target_shift = clamp(target_shift, safe_lo, safe_hi)
-        elif right_limit < obs_right - 0.5 * ego_width_m:
-            target_shift = clamp(0.5 * (obs_right - 0.5 * ego_width_m + right_limit), min(need_right, right_limit), need_right)
+        elif eff_right_lim < obs_right - 0.5 * ego_width_m:
+            target_shift = clamp(
+                0.5 * (obs_right - 0.5 * ego_width_m + eff_right_lim), min(need_right, eff_right_lim), need_right
+            )
             target_shift = clamp(target_shift, safe_lo, safe_hi)
         else:
-            # Strictly respect yellow solid borders even in tight squeeze (never cross hard border!)
             raw_shift = need_left if left_clear >= right_clear else need_right
             target_shift = clamp(raw_shift, safe_lo, safe_hi)
 
-        s_lo = proj.s - lon_half - 1.5
-        s_hi = proj.s + lon_half + 1.5
+        # Extended downstream plateau (+4.2m) prevents Pure Pursuit lookahead from cutting back early into cone/guardrail!
+        s_lo = proj.s - lon_half - 2.8
+        s_hi = proj.s + lon_half + 4.2
+        eff_blend = max(blend_dist_m, abs(target_shift) * 3.0) if abs(target_shift) > 3.0 else blend_dist_m
         gate_ranges.append((max(0.0, s_lo - 6.0), s_hi + 4.0))
-        for i in range(n):
-            si = float(base_path.s[i])
-            if s_lo <= si <= s_hi:
-                w = 1.0
-            elif s_lo - blend_dist_m < si < s_lo:
-                u = (si - (s_lo - blend_dist_m)) / blend_dist_m
-                w = 0.5 * (1.0 - math.cos(math.pi * u))
-            elif s_hi < si < s_hi + blend_dist_m:
-                u = ((s_hi + blend_dist_m) - si) / blend_dist_m
-                w = 0.5 * (1.0 - math.cos(math.pi * u))
-            else:
-                continue
-            cand = target_shift * w
-            if abs(cand) > abs(shifts[i]):
-                shifts[i] = cand
+
+        s_arr = base_path.s
+        w = np.zeros(n, dtype=np.float64)
+        mask_mid = (s_arr >= s_lo) & (s_arr <= s_hi)
+        w[mask_mid] = 1.0
+        mask_in = (s_arr > s_lo - eff_blend) & (s_arr < s_lo)
+        if np.any(mask_in):
+            u = (s_arr[mask_in] - (s_lo - eff_blend)) / eff_blend
+            w[mask_in] = 0.5 * (1.0 - np.cos(math.pi * u))
+        mask_out = (s_arr > s_hi) & (s_arr < s_hi + eff_blend)
+        if np.any(mask_out):
+            u = ((s_hi + eff_blend) - s_arr[mask_out]) / eff_blend
+            w[mask_out] = 0.5 * (1.0 - np.cos(math.pi * u))
+        cand = target_shift * w
+        better = np.abs(cand) > np.abs(shifts)
+        shifts[better] = cand[better]
 
     if float(np.max(np.abs(shifts))) < 0.05:
         return base_path, gate_ranges
 
     new_pts = base_path.points.copy()
-    for i in range(n):
-        d = float(shifts[i])
-        if abs(d) < 1e-4:
-            continue
-        hdg = float(base_path.headings[i])
-        new_pts[i, 0] += -math.sin(hdg) * d
-        new_pts[i, 1] += math.cos(hdg) * d
+    new_pts[:, 0] += -np.sin(base_path.headings) * shifts
+    new_pts[:, 1] += np.cos(base_path.headings) * shifts
 
     return build_reference_path(new_pts, spacing=0.5, smooth_window=7, smooth_passes=1), gate_ranges

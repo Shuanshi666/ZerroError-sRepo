@@ -45,6 +45,7 @@ class RobustLongitudinalController(LongitudinalController):
         super().__init__(veh_cfg, lon_cfg)
         self.low_rate_mode = low_rate_mode
         self.disable_kickdown_probe = disable_kickdown_probe
+        self._latched_low_v_high_gear = False
         self._last_dt: float = 0.033
         self._robust_stall_time: float = 0.0
         self._high_gear_reconfirm_time: float = 0.0
@@ -53,6 +54,7 @@ class RobustLongitudinalController(LongitudinalController):
 
     def reset(self) -> None:
         super().reset()
+        self._latched_low_v_high_gear = False
         self._robust_stall_time = 0.0
         self._high_gear_reconfirm_time = 0.0
         self._last_urgent_brake = False
@@ -89,6 +91,7 @@ class RobustLongitudinalController(LongitudinalController):
             "_gear_shift_hold_time",
             "_robust_stall_time",
             "_high_gear_reconfirm_time",
+            "_latched_low_v_high_gear",
         )
         for attr in scalar_attrs:
             if hasattr(other, attr) and hasattr(self, attr):
@@ -133,6 +136,16 @@ class RobustLongitudinalController(LongitudinalController):
 
         return super()._step_shift_stm(speed_pos, a_est)
 
+    @staticmethod
+    def launch_steering(steering: float, speed: float) -> float:
+        """Reduce tire scrub until the wheels are rolling, then restore steering."""
+        limit = min(1.0, 0.26 + 0.85 * abs(speed))
+        return clamp(steering, -limit, limit)
+
+    @property
+    def _is_15hz(self) -> bool:
+        return 0.045 <= self._last_dt <= 0.085
+
     def _apply_tc_supervision(
         self,
         throttle: float,
@@ -149,7 +162,10 @@ class RobustLongitudinalController(LongitudinalController):
 
         # During gentle static-friction breakaway (v < 0.8 m/s, actual accel < 1.6 m/s^2),
         # ignore artificial jerk spikes caused by v jumping from 0.00 -> 0.04 m/s so launch never stalls!
-        if ht_1st_flat and is_flat and speed < 0.80 and a_inst < 1.65 and a_est < 1.45:
+        gentle = a_inst < 1.65 and a_est < 1.45
+        if self._is_15hz:
+            gentle = a_inst < 0.75 and a_est < 0.75 and a_inst - self._prev_inst_accel < 0.55
+        if ht_1st_flat and is_flat and speed < 0.80 and gentle:
             return throttle, False, False
 
         th_out, tc_act, cut = super()._apply_tc_supervision(
@@ -162,7 +178,7 @@ class RobustLongitudinalController(LongitudinalController):
             keep_alive_floor=keep_alive_floor,
         )
         # Preserve gentle clutch-engaged floor on moderate breakaway acceleration (a_inst < 2.2)
-        if ht_1st_flat and is_flat and speed < 0.65 and a_inst < 2.2 and a_est < 2.0 and th_out < keep_alive_floor:
+        if not self._is_15hz and ht_1st_flat and is_flat and speed < 0.65 and a_inst < 2.2 and a_est < 2.0 and th_out < keep_alive_floor:
             th_out = min(throttle, max(keep_alive_floor, 0.55 * throttle))
             self._accel_throttle_cmd = max(self._accel_throttle_cmd, th_out)
         return th_out, tc_act, cut
@@ -189,7 +205,7 @@ class RobustLongitudinalController(LongitudinalController):
 
         d_inst = max(0.0, -a_inst)
         d_est = max(0.0, -a_est)
-        cbc_active = metacar_brake_mode and speed > 3.5 and abs_steer > 0.25
+        cbc_active = metacar_brake_mode and speed > (2.4 if self._is_15hz else 3.5) and abs_steer > 0.25
 
         # Only apply jerk-lead when ALREADY decelerating meaningfully (prevents 0->2.8 reapply step
         # from falsely triggering a hard dump-to-zero limit cycle!).
@@ -230,6 +246,8 @@ class RobustLongitudinalController(LongitudinalController):
             # At 14-16 m/s aero+driveline drag already contributes ~1.0-1.3 m/s^2, so trim brake ceiling
             # proportionally with speed to prevent 2-frame lagged braking from ever breaching -5.0 m/s^2!
             speed_headroom = clamp(1.0 - 0.018 * max(0.0, speed - 6.0), 0.78, 1.0)
+            if self._is_15hz:
+                speed_headroom *= 0.90
             base_ceil = self._abs_brake_ceiling * cbc_scale * speed_headroom + slope_brake_ff
             eff_ceiling = min(0.105 + slope_brake_ff, base_ceil * 1.08) if high_demand_brake else base_ceil
             brake = min(brake, eff_ceiling)
@@ -299,7 +317,18 @@ class RobustLongitudinalController(LongitudinalController):
         # 1. Cornering / high-steering lateral tire-scrub protection (prevents -5.1..-5.3 m/s^2 spikes!)
         eff_speed_limit = speed_limit_mps
         abs_steer = abs(steering_cmd)
-        if not reverse and not force_hold and abs_steer > 0.45 and ego_speed > 3.0:
+        parked = actual_gear == GearMode.PARKING and abs(ego_speed) < 0.30
+        if parked:
+            self._in_high_gear = self._ever_in_high_gear = False
+            self._accel_throttle_cmd = self._slope_deadzone_boost = 0.0
+            self._reset_shift_stm()
+        if parked or reverse or force_hold or ego_speed < 0.35:
+            self._latched_low_v_high_gear = False
+            self._high_gear_reconfirm_time = 0.0
+        if self._is_15hz and not reverse and not force_hold and abs_steer > 0.40 and ego_speed > 2.4:
+            cap = max(2.6, 5.5 - 4.2 * (abs_steer - 0.40))
+            eff_speed_limit = cap if eff_speed_limit is None else min(cap, eff_speed_limit)
+        elif not reverse and not force_hold and abs_steer > 0.45 and ego_speed > 3.0:
             v_steer_cap = max(3.6, 6.8 - 4.2 * (abs_steer - 0.45))
             eff_speed_limit = min(eff_speed_limit, v_steer_cap) if eff_speed_limit is not None else v_steer_cap
 
@@ -325,7 +354,7 @@ class RobustLongitudinalController(LongitudinalController):
             and not self._in_high_gear
             and want_drive
             and abs(ego_speed) < 0.85
-            and self._prev_throttle >= 0.0032
+            and self._prev_throttle >= 0.0025
             and self._estimated_accel < 0.35
             and self._inst_accel < 0.40
         ):
@@ -349,13 +378,14 @@ class RobustLongitudinalController(LongitudinalController):
             and want_drive
             and slope_rad < 0.04
             and 0.65 <= ego_speed <= 4.75
-            and self._prev_throttle >= 0.014
+            and self._prev_throttle >= (0.010 if self._is_15hz else 0.014)
             and self._estimated_accel < 0.35
             and self._inst_accel < 0.50
-            and (actual_throttle is None or actual_throttle >= 0.012)
+            and (actual_throttle is None or actual_throttle >= (0.010 if self._is_15hz else 0.012))
         ):
             self._high_gear_reconfirm_time += dt_eff
-            if self._high_gear_reconfirm_time >= 0.45:
+            if self._high_gear_reconfirm_time >= 0.35:
+                self._latched_low_v_high_gear = True
                 self._in_high_gear = True
                 self._high_gear_reconfirm_time = 0.0
                 self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.065)
@@ -387,6 +417,14 @@ class RobustLongitudinalController(LongitudinalController):
             actual_gear=actual_gear,
         )
 
+        if self._inst_accel > 2.8 and prev_th_before < 0.025:
+            self._latched_low_v_high_gear = False
+            self._high_gear_reconfirm_time = 0.0
+        if self._latched_low_v_high_gear and out.gear == GearMode.DRIVE:
+            self._in_high_gear = True
+            if ego_speed >= 4.75:
+                self._latched_low_v_high_gear = False
+
         # 5. Prevent false `launch_cut_active` zero-cut from stalling low-speed breakaway (VLA 45s creep!)
         # When speed < 0.75 m/s and actual accel is still gentle (< 1.5 m/s^2), hold/nudge throttle smoothly
         # instead of dropping to 0.000 (where turning drag immediately stops the car back to v=0!).
@@ -397,6 +435,7 @@ class RobustLongitudinalController(LongitudinalController):
             and out.gear == GearMode.DRIVE
             and out.brake <= 0.0
             and out.throttle < 0.003
+            and not self._is_15hz
             and out.tc_active
             and abs(ego_speed) < 0.75
             and self._inst_accel < 1.50
@@ -428,6 +467,8 @@ class RobustLongitudinalController(LongitudinalController):
             and (-self._estimated_accel) < 2.60
         ):
             speed_headroom = clamp(1.0 - 0.022 * max(0.0, ego_speed - 6.0), 0.74, 1.0)
+            if self._is_15hz:
+                speed_headroom *= 0.90
             safe_target = self._abs_brake_ceiling * 0.88 * speed_headroom
             target_prefill = min(safe_target, max(out.brake, prev_br_before + 0.75 * dt_eff))
             if target_prefill > out.brake:
@@ -497,6 +538,33 @@ class RobustLongitudinalController(LongitudinalController):
                 self._prev_brake = out.brake
                 if self._recent_brakes:
                     self._recent_brakes[-1] = out.brake
+
+        if out.gear == GearMode.DRIVE and self._high_torque_1st_gear and not reverse and not force_hold:
+            th = out.throttle
+            if self._latched_low_v_high_gear:
+                if self._inst_accel > 2.8:
+                    th, out.tc_active = 0.0, True
+                elif want_drive and not out.tc_active and out.brake == 0 and out.target_speed > ego_speed + 0.15:
+                    th = clamp(max(th, prev_th_before + 0.20 * dt_eff), 0.045, 0.22)
+                th = min(th, 0.22, actual_throttle + 0.10 if actual_throttle is not None else 0.22)
+            elif self._is_15hz and not self._in_high_gear and slope_rad < 0.04 and ego_speed < 3.4:
+                if ego_speed < 0.55:
+                    cap = 0.0115 if abs_steer > 0.35 else 0.0095
+                elif ego_speed < 1.35:
+                    cap = 0.0105
+                elif ego_speed < 2.35:
+                    cap = 0.012
+                else:
+                    cap = 0.0165
+                th = min(th, cap)
+                if self._inst_accel >= 2.2 or (
+                    self._inst_accel >= 0.70 and self._inst_accel - self._prev_inst_accel >= 0.55
+                ):
+                    th, out.tc_active = 0.0, True
+            if th != out.throttle:
+                out.throttle = self._prev_throttle = self._accel_throttle_cmd = th
+                if self._recent_throttles:
+                    self._recent_throttles[-1] = th
 
         # Hard invariant: strictly mutually exclusive throttle and brake
         if out.throttle > 0.0 and out.brake > 0.0:

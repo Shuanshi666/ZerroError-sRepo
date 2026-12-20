@@ -39,6 +39,7 @@ from metacar import (  # noqa: E402
     SceneStaticData,
     SimCarMsg,
     TrafficLightState,
+    Vector2,
     VehicleControl,
 )
 
@@ -51,6 +52,7 @@ from core import (  # noqa: E402
     LongitudinalController,
     LongitudinalState,
     OBB2D,
+    ProjectionResult,
     ReferencePath,
     SingleVehicleRunner,
     TelemetryStats,
@@ -71,6 +73,7 @@ from core import (  # noqa: E402
     project_obstacles,
     wrap_angle,
 )
+from core.longitudinal_controller import ShiftStage  # noqa: E402
 from robust_longitudinal import RobustLongitudinalController  # noqa: E402
 
 # Read-only imports of the 27 full-score single-element controllers
@@ -88,7 +91,7 @@ from scenes.elements.e11_lane_change import LaneChangeController, LaneChangeStat
 from scenes.elements.e12_auxiliary_road import AuxiliaryRoadController  # noqa: E402
 from scenes.elements.e13_roundabout import RoundaboutController  # noqa: E402
 from scenes.elements.e14_left_overtake import LeftOvertakeController  # noqa: E402
-from scenes.elements.e15_complex_overtake import ComplexOvertakeController  # noqa: E402
+from scenes.elements.e15_complex_overtake import ComplexOvertakeController, ComplexOvertakeState  # noqa: E402
 from scenes.elements.e16_slope_parking import SlopeParkingController  # noqa: E402
 from scenes.elements.e17_t_junction import TJunctionController  # noqa: E402
 from scenes.elements.e18_crossroad import CrossroadController  # noqa: E402
@@ -117,6 +120,134 @@ _NON_BLOCKING_LC_TYPES = frozenset(
     }
 )
 
+_ALWAYS_IGNORED_OBS_TYPES = frozenset(
+    {
+        ObstacleType.ROAD_MARK,
+        ObstacleType.TRAFFIC_LIGHT,
+    }
+)
+
+
+def _rdp_simplify_points(pts: Sequence[Any], eps: float = 0.002) -> list[Any]:
+    """Iterative Ramer-Douglas-Peucker simplification preserving exact endpoints & Vector2 objects.
+
+    Collapses 500-pt straight MetaCar lanes to 2 exact endpoints (250x faster `points_to_array` in
+    `match_ego_to_lane`) while keeping curved roads within `eps` meters (2 mm).
+    """
+    n = len(pts)
+    if n <= 2:
+        return list(pts)
+
+    xs = [float(p.x) for p in pts]
+    ys = [float(p.y) for p in pts]
+    eps2 = eps * eps
+    keep = bytearray(n)
+    keep[0] = 1
+    keep[n - 1] = 1
+
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 <= i0 + 1:
+            continue
+        x0, y0 = xs[i0], ys[i0]
+        dx = xs[i1] - x0
+        dy = ys[i1] - y0
+        l2 = dx * dx + dy * dy
+        max_d2 = -1.0
+        best_idx = -1
+        if l2 <= 1e-12:
+            for i in range(i0 + 1, i1):
+                ddx = xs[i] - x0
+                ddy = ys[i] - y0
+                d2 = ddx * ddx + ddy * ddy
+                if d2 > max_d2:
+                    max_d2 = d2
+                    best_idx = i
+        else:
+            inv_l2 = 1.0 / l2
+            for i in range(i0 + 1, i1):
+                px = xs[i] - x0
+                py = ys[i] - y0
+                t = (px * dx + py * dy) * inv_l2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                rx = px - t * dx
+                ry = py - t * dy
+                d2 = rx * rx + ry * ry
+                if d2 > max_d2:
+                    max_d2 = d2
+                    best_idx = i
+        if max_d2 > eps2 and best_idx != -1:
+            keep[best_idx] = 1
+            stack.append((i0, best_idx))
+            stack.append((best_idx, i1))
+
+    return [pts[i] for i in range(n) if keep[i]]
+
+
+class _CompactBorderProxy:
+    """Lightweight BorderInfo proxy with RDP-compressed `path_points`."""
+
+    __slots__ = ("_base", "type", "path_points")
+
+    def __init__(self, base: Any, eps: float = 0.002) -> None:
+        self._base = base
+        self.type = base.type
+        pts = base.path_points or ()
+        self.path_points = _rdp_simplify_points(pts, eps=eps) if len(pts) > 3 else list(pts)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+class _CompactLaneProxy:
+    """Lightweight LaneInfo proxy with RDP-compressed centerline & border polylines."""
+
+    __slots__ = (
+        "_base",
+        "id",
+        "width",
+        "left_lane_id",
+        "right_lane_id",
+        "path_points",
+        "left_border",
+        "right_border",
+    )
+
+    def __init__(self, base: Any, eps: float = 0.002) -> None:
+        self._base = base
+        self.id = base.id
+        self.width = base.width
+        self.left_lane_id = getattr(base, "left_lane_id", "")
+        self.right_lane_id = getattr(base, "right_lane_id", "")
+        pts = base.path_points or ()
+        self.path_points = _rdp_simplify_points(pts, eps=eps) if len(pts) > 3 else list(pts)
+        self.left_border = _CompactBorderProxy(base.left_border, eps=eps) if base.left_border is not None else None
+        self.right_border = _CompactBorderProxy(base.right_border, eps=eps) if base.right_border is not None else None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+class _CompactRoadProxy:
+    """Lightweight RoadInfo proxy exposing RDP-compressed lanes for 20x faster `match_ego_to_lane`."""
+
+    __slots__ = ("_base", "id", "begin_pos", "end_pos", "stop_line", "lanes")
+
+    def __init__(self, base: RoadInfo, eps: float = 0.002) -> None:
+        self._base = base
+        self.id = base.id
+        self.begin_pos = base.begin_pos
+        self.end_pos = base.end_pos
+        self.stop_line = base.stop_line
+        self.lanes = [_CompactLaneProxy(ln, eps=eps) for ln in (base.lanes or ())]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
 
 def _norm_road_id(road_id: str | None) -> str:
     """Normalize MetaCar road IDs identically to core.perception._normalize_road_id."""
@@ -127,7 +258,7 @@ def _norm_road_id(road_id: str | None) -> str:
 
 
 class _FastReferencePath(ReferencePath):
-    """ReferencePath with mathematically exact chunk-AABB accelerated unhinted projection."""
+    """ReferencePath with mathematically exact chunk-AABB & precomputed-segment projection."""
 
     _CHUNK_SIZE: int = 24
 
@@ -141,11 +272,37 @@ class _FastReferencePath(ReferencePath):
     ) -> None:
         super().__init__(points=points, s=s, headings=headings, curvatures=curvatures, slopes=slopes)
         n = len(points)
+        if n >= 2:
+            xy = np.ascontiguousarray(points[:, :2], dtype=np.float64)
+            x0 = np.ascontiguousarray(xy[:-1, 0])
+            y0 = np.ascontiguousarray(xy[:-1, 1])
+            sx = np.ascontiguousarray(xy[1:, 0] - x0)
+            sy = np.ascontiguousarray(xy[1:, 1] - y0)
+            s2 = sx * sx + sy * sy
+            seg_len = np.sqrt(s2)
+            inv_s2 = np.where(s2 > 1e-12, 1.0 / np.where(s2 > 1e-12, s2, 1.0), 0.0)
+            self._x0 = x0
+            self._y0 = y0
+            self._sx = sx
+            self._sy = sy
+            self._inv_s2 = inv_s2
+            self._seg_len = seg_len
+            self._seg_heading = np.where(seg_len > 1e-9, np.arctan2(sy, sx), 0.0)
+            self._cum_s = np.ascontiguousarray(s, dtype=np.float64)
+        else:
+            self._x0 = np.empty(0, dtype=np.float64)
+            self._y0 = np.empty(0, dtype=np.float64)
+            self._sx = np.empty(0, dtype=np.float64)
+            self._sy = np.empty(0, dtype=np.float64)
+            self._inv_s2 = np.empty(0, dtype=np.float64)
+            self._seg_len = np.empty(0, dtype=np.float64)
+            self._seg_heading = np.empty(0, dtype=np.float64)
+            self._cum_s = np.ascontiguousarray(s, dtype=np.float64)
+
         if n > 120:
             n_seg = n - 1
             cs = self._CHUNK_SIZE
             n_chunks = (n_seg + cs - 1) // cs
-            xy = points[:, :2]
             c_xmin = np.empty(n_chunks, dtype=np.float64)
             c_xmax = np.empty(n_chunks, dtype=np.float64)
             c_ymin = np.empty(n_chunks, dtype=np.float64)
@@ -168,7 +325,7 @@ class _FastReferencePath(ReferencePath):
 
     @classmethod
     def from_reference_path(cls, path: ReferencePath) -> ReferencePath:
-        if isinstance(path, cls) or len(path) <= 120:
+        if isinstance(path, cls) or len(path) < 2:
             return path
         return cls(
             points=path.points,
@@ -178,6 +335,44 @@ class _FastReferencePath(ReferencePath):
             slopes=path.slopes,
         )
 
+    def _project_slice(self, x: float, y: float, i0: int, i1: int) -> tuple[int, float, float, float, float]:
+        """Exact segment projection on [i0, i1) returning (best_idx, best_t, proj_x, proj_y, dist_sq)."""
+        x0 = self._x0[i0:i1]
+        y0 = self._y0[i0:i1]
+        sx = self._sx[i0:i1]
+        sy = self._sy[i0:i1]
+        dx = x - x0
+        dy = y - y0
+        t = (dx * sx + dy * sy) * self._inv_s2[i0:i1]
+        np.clip(t, 0.0, 1.0, out=t)
+        px = x0 + t * sx
+        py = y0 + t * sy
+        d2 = (x - px) ** 2 + (y - py) ** 2
+        bl = int(np.argmin(d2))
+        return i0 + bl, float(t[bl]), float(px[bl]), float(py[bl]), float(d2[bl])
+
+    def _build_proj_result(
+        self, x: float, y: float, best_idx: int, best_t: float, best_px: float, best_py: float, best_d2: float
+    ) -> ProjectionResult:
+        best_dist = math.sqrt(best_d2)
+        seg_len = float(self._seg_len[best_idx])
+        if seg_len > 1e-9:
+            inv_l = 1.0 / seg_len
+            tx = float(self._sx[best_idx]) * inv_l
+            ty = float(self._sy[best_idx]) * inv_l
+            d = tx * (y - best_py) - ty * (x - best_px)
+        else:
+            d = best_dist
+        return ProjectionResult(
+            s=float(self._cum_s[best_idx]) + best_t * seg_len,
+            d=float(d),
+            index=best_idx,
+            heading=float(self._seg_heading[best_idx]),
+            proj_x=best_px,
+            proj_y=best_py,
+            distance=best_dist,
+        )
+
     def project(
         self,
         x: float,
@@ -185,48 +380,51 @@ class _FastReferencePath(ReferencePath):
         hint_index: int | None = None,
         search_window: int = 50,
     ):
-        if hint_index is not None or self._n_chunks == 0:
+        n_seg = len(self._x0)
+        if n_seg == 0:
             return super().project(x, y, hint_index=hint_index, search_window=search_window)
+
+        if hint_index is not None and 0 <= hint_index < n_seg:
+            i0 = max(0, hint_index - search_window)
+            i1 = min(n_seg, hint_index + search_window + 1)
+            b_idx, b_t, b_px, b_py, b_d2 = self._project_slice(x, y, i0, i1)
+            return self._build_proj_result(x, y, b_idx, b_t, b_px, b_py, b_d2)
+
+        if self._n_chunks == 0:
+            b_idx, b_t, b_px, b_py, b_d2 = self._project_slice(x, y, 0, n_seg)
+            return self._build_proj_result(x, y, b_idx, b_t, b_px, b_py, b_d2)
 
         dx = np.maximum(0.0, np.maximum(self._c_xmin - x, x - self._c_xmax))
         dy = np.maximum(0.0, np.maximum(self._c_ymin - y, y - self._c_ymax))
         box_d2 = dx * dx + dy * dy
 
         cs = self._CHUNK_SIZE
-        n_seg = len(self.points) - 1
         best_c = int(np.argmin(box_d2))
+        i0 = best_c * cs
+        b_idx, b_t, b_px, b_py, best_d2 = self._project_slice(x, y, i0, min(n_seg, i0 + cs))
 
-        def _eval_chunk(c: int):
-            i0 = c * cs
-            i1 = min(n_seg, i0 + cs)
-            mid = (i0 + i1) // 2
-            half = max(1, (i1 - i0) // 2 + 1)
-            return super(_FastReferencePath, self).project(x, y, hint_index=mid, search_window=half)
-
-        best_res = _eval_chunk(best_c)
-        best_d2 = best_res.distance * best_res.distance
         cand_chunks = np.flatnonzero(box_d2 <= best_d2 + 1e-9)
-        for c_idx in cand_chunks:
-            c = int(c_idx)
-            if c == best_c:
-                continue
-            if float(box_d2[c]) > best_d2 + 1e-9:
-                continue
-            res = _eval_chunk(c)
-            d2 = res.distance * res.distance
-            if d2 < best_d2 - 1e-12 or (abs(d2 - best_d2) <= 1e-12 and res.index < best_res.index):
-                best_res = res
-                best_d2 = d2
-        return best_res
+        if len(cand_chunks) > 1:
+            for c_idx in cand_chunks:
+                c = int(c_idx)
+                if c == best_c:
+                    continue
+                if float(box_d2[c]) > best_d2 + 1e-9:
+                    continue
+                ci0 = c * cs
+                idx, t_val, px, py, d2 = self._project_slice(x, y, ci0, min(n_seg, ci0 + cs))
+                if d2 < best_d2 - 1e-12 or (abs(d2 - best_d2) <= 1e-12 and idx < b_idx):
+                    b_idx, b_t, b_px, b_py, best_d2 = idx, t_val, px, py, d2
+        return self._build_proj_result(x, y, b_idx, b_t, b_px, b_py, best_d2)
 
 
 def _wrap_controller_paths(ctrl: BaseSceneController | None) -> None:
-    """Upgrade any long ReferencePath attributes on a controller to _FastReferencePath."""
+    """Upgrade ReferencePath attributes on a controller to _FastReferencePath."""
     if ctrl is None:
         return
     for attr in ("ref_path", "base_path", "route_path", "active_path", "initial_lane_path", "target_lane_path"):
         val = getattr(ctrl, attr, None)
-        if isinstance(val, ReferencePath) and not isinstance(val, _FastReferencePath) and len(val) > 120:
+        if isinstance(val, ReferencePath) and not isinstance(val, _FastReferencePath) and len(val) >= 2:
             setattr(ctrl, attr, _FastReferencePath.from_reference_path(val))
 
 
@@ -235,6 +433,7 @@ class _SpatialRoadIndex:
 
     def __init__(self, roads: Sequence[RoadInfo], cell_size: float = 40.0) -> None:
         self._roads: list[RoadInfo] = list(roads)
+        self._compact_roads: list[Any] = [_CompactRoadProxy(r, eps=0.004) for r in self._roads]
         self._cell_size: float = max(10.0, float(cell_size))
         self._aabbs: list[tuple[float, float, float, float]] = []
         self._grid: dict[tuple[int, int], list[int]] = {}
@@ -349,21 +548,23 @@ class _SpatialRoadIndex:
         self,
         ego_x: float,
         ego_y: float,
-        radius: float = 72.0,
-        hysteresis: float = 12.0,
+        radius: float = 28.0,
+        hysteresis: float = 6.0,
         extra_points: tuple[tuple[float, float], ...] = (),
         required_road_ids: tuple[str, ...] = (),
-    ) -> list[RoadInfo]:
-        n = len(self._roads)
-        if n <= 20:
-            return list(self._roads)
+        use_compact: bool = True,
+    ) -> list[Any]:
+        src = self._compact_roads if use_compact else self._roads
+        n = len(src)
+        if n <= 12:
+            return list(src)
 
         cand, min_d = self._query_circle(ego_x, ego_y, radius)
 
-        # Guarantee bit-exact match_ego_to_lane even when ego is far from roads
-        # (opposite-direction yaw penalty in match_ego_to_lane is <= 16.3 m).
-        if not cand or (min_d + 30.0 > radius - hysteresis):
-            exp_r = max(radius * 2.5, (min_d + 45.0) if math.isfinite(min_d) else 240.0)
+        # Guarantee exact match_ego_to_lane even when ego is far from roads
+        # (opposite-direction yaw penalty in match_ego_to_lane is <= 10.0 + 2*pi = 16.28 m).
+        if not cand or (min_d + 16.5 > radius - hysteresis):
+            exp_r = max(radius + 18.0, (min_d + 17.5 + hysteresis) if math.isfinite(min_d) else 240.0)
             cand_exp, _ = self._query_circle(ego_x, ego_y, exp_r)
             cand.update(cand_exp)
             if not cand:
@@ -377,7 +578,7 @@ class _SpatialRoadIndex:
                     cand.add(idx)
 
         for px, py in extra_points:
-            ep_cand, _ = self._query_circle(px, py, 36.0)
+            ep_cand, _ = self._query_circle(px, py, 24.0)
             cand.update(ep_cand)
 
         for rid in required_road_ids:
@@ -386,7 +587,7 @@ class _SpatialRoadIndex:
                 for idx in self._id_to_indices.get(nid, ()):
                     cand.add(idx)
 
-        return [self._roads[i] for i in sorted(cand)]
+        return [src[i] for i in sorted(cand)]
 
 
 class _SpatialStaticDataProxy:
@@ -396,14 +597,14 @@ class _SpatialStaticDataProxy:
         self,
         base: SceneStaticData,
         road_index: _SpatialRoadIndex,
-        query_radius: float = 72.0,
-        refresh_dist: float = 12.0,
+        query_radius: float = 28.0,
+        refresh_dist: float = 6.0,
     ) -> None:
         self._base = base
         self._road_index = road_index
         self._query_radius = float(query_radius)
         self._refresh_dist = float(refresh_dist)
-        self.roads: list[RoadInfo] = list(base.roads) if len(base.roads) <= 20 else []
+        self.roads: list[Any] = list(road_index._compact_roads) if road_index.total_roads <= 12 else []
         self.route = base.route
         self.sub_scenes = base.sub_scenes
         self.vla_extension = base.vla_extension
@@ -411,6 +612,7 @@ class _SpatialStaticDataProxy:
         self._last_ego_xy: tuple[float, float] | None = None
         self._last_extra_pts: tuple[tuple[float, float], ...] = ()
         self._last_tl_ids: tuple[str, ...] = ()
+        self._last_use_compact: bool = True
 
     def set_route(self, route: list) -> None:
         self.route = route
@@ -422,14 +624,17 @@ class _SpatialStaticDataProxy:
         extra_points: tuple[tuple[float, float], ...] = (),
         required_road_ids: tuple[str, ...] = (),
         force: bool = False,
+        use_compact: bool = True,
     ) -> int:
         """Update `.roads` in-place when ego moves beyond hysteresis or query inputs change."""
-        if self._road_index.total_roads <= 20:
-            if len(self.roads) != self._road_index.total_roads:
-                self.roads[:] = self._road_index._roads
+        if self._road_index.total_roads <= 12:
+            src = self._road_index._compact_roads if use_compact else self._road_index._roads
+            if force or use_compact != self._last_use_compact or len(self.roads) != len(src):
+                self.roads[:] = src
+                self._last_use_compact = use_compact
             return len(self.roads)
 
-        need_refresh = force or (self._last_ego_xy is None)
+        need_refresh = force or (self._last_ego_xy is None) or (use_compact != self._last_use_compact)
         if not need_refresh and self._last_ego_xy is not None:
             if math.hypot(ego_x - self._last_ego_xy[0], ego_y - self._last_ego_xy[1]) >= self._refresh_dist:
                 need_refresh = True
@@ -452,11 +657,13 @@ class _SpatialStaticDataProxy:
                 hysteresis=self._refresh_dist,
                 extra_points=extra_points,
                 required_road_ids=required_road_ids,
+                use_compact=use_compact,
             )
             self.roads[:] = nearby
             self._last_ego_xy = (ego_x, ego_y)
             self._last_extra_pts = extra_points
             self._last_tl_ids = required_road_ids
+            self._last_use_compact = use_compact
         return len(self.roads)
 
     def __getattr__(self, name: str) -> Any:
@@ -478,12 +685,13 @@ class _FilteredMsgProxy:
 
 
 class _TelemetryAwareRobustLon(RobustLongitudinalController):
-    """RobustLongitudinalController with runtime telemetry injection & strict speed-limit guard.
+    """RobustLongitudinalController with runtime telemetry injection & continuous-scene fixes.
 
     Allows unmodified read-only element controllers (`e01..e27`) to receive `actual_gear`,
-    `actual_throttle`, `actual_brake`, steering fallback (for CBC / tire-scrub protection),
-    and strict global speed-limit enforcement (`<= 58.5 km/h`) with ZERO edits to `code/core/`,
-    `code/scenes/elements/`, or `code/robust_longitudinal.py`.
+    `actual_throttle`, `actual_brake`, steering fallback, strict global speed-limit enforcement,
+    PARKING->1st-gear slope relaunch safety, 4.78 m/s rev-limiter upshift, <3.0 m/s 2nd-gear
+    re-latch preservation, and 2nd-gear cornering cruise compensation with ZERO edits to
+    `code/core/`, `code/scenes/elements/`, or `code/robust_longitudinal.py`.
     """
 
     def __init__(
@@ -503,7 +711,55 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         self._rt_actual_throttle: float | None = None
         self._rt_actual_brake: float | None = None
         self._rt_speed_limit_cap: float | None = None
+        self._junction_pitch = 0.0
         self._lat_ref: LateralController | None = None
+
+        # Continuous-scene longitudinal reliability state
+        self._confirmed_2nd_gear_low_v: bool = False
+        self._low_v_2nd_confirm_time: float = 0.0
+        self._rl_stm_stage: int = 0  # 0=IDLE, 1=KICK, 2=CUT, 3=VERIFY
+        self._rl_stm_frames: int = 0
+        self._rl_plateau_time: float = 0.0
+        self._rl_cooldown: float = 0.0
+        self._post_parking_guard_time: float = 0.0
+        self._saw_cmd_parking: bool = False
+
+    def reset(self) -> None:
+        super().reset()
+        self._confirmed_2nd_gear_low_v = False
+        self._low_v_2nd_confirm_time = 0.0
+        self._rl_stm_stage = 0
+        self._rl_stm_frames = 0
+        self._rl_plateau_time = 0.0
+        self._rl_cooldown = 0.0
+        self._post_parking_guard_time = 0.0
+        self._saw_cmd_parking = False
+
+    def copy_full_state_from(self, other: LongitudinalController) -> None:
+        super().copy_full_state_from(other)
+        for attr in ("_confirmed_2nd_gear_low_v", "_low_v_2nd_confirm_time", "_post_parking_guard_time", "_saw_cmd_parking"):
+            if hasattr(other, attr):
+                setattr(self, attr, getattr(other, attr))
+        self._rl_stm_stage = 0
+        self._rl_stm_frames = 0
+        self._rl_plateau_time = 0.0
+        self._rl_cooldown = 0.0
+
+    def reset_for_parked_relaunch(self) -> None:
+        """Reset transmission gear memory after PARKING lockup (MetaCar physically resets to 1st gear)."""
+        self._ever_in_high_gear = False
+        self._in_high_gear = False
+        self._confirmed_2nd_gear_low_v = False
+        self._high_gear_reconfirm_time = 0.0
+        self._latched_low_v_high_gear = False
+        self._low_v_2nd_confirm_time = 0.0
+        self._rl_stm_stage = 0
+        self._rl_stm_frames = 0
+        self._rl_plateau_time = 0.0
+        self._post_parking_guard_time = 0.65
+        self._accel_throttle_cmd = 0.0
+        self._prev_throttle = 0.0
+        self._reset_shift_stm()
 
     def attach_lateral_ref(self, lat_ctrl: LateralController | None) -> None:
         self._lat_ref = lat_ctrl
@@ -519,6 +775,13 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         self._rt_actual_throttle = actual_throttle
         self._rt_actual_brake = actual_brake
         self._rt_speed_limit_cap = speed_limit_cap
+
+    def _sync_throttle(self, out: Any, th: float) -> None:
+        th_c = clamp(th, 0.0, 1.0)
+        out.throttle = th_c
+        self._prev_throttle = th_c
+        if self._recent_throttles:
+            self._recent_throttles[-1] = th_c
 
     def compute(
         self,
@@ -538,6 +801,7 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         actual_throttle: float | None = None,
         actual_brake: float | None = None,
     ):
+        dt_eff = max(dt, 1e-3)
         eff_gear = actual_gear if actual_gear is not None else self._rt_actual_gear
         eff_th = actual_throttle if actual_throttle is not None else self._rt_actual_throttle
         eff_br = actual_brake if actual_brake is not None else self._rt_actual_brake
@@ -546,11 +810,70 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
         if self._rt_speed_limit_cap is not None:
             eff_lim = min(eff_lim, self._rt_speed_limit_cap) if eff_lim is not None else self._rt_speed_limit_cap
 
+        # The T-junction route may start with a flat or smoothed height profile
+        # while the vehicle is still on the approach ramp.
+        if self._junction_pitch > math.radians(8) and slope_rad >= -0.02:
+            slope_rad = max(slope_rad, self._junction_pitch)
         eff_steer = steering_cmd
         if eff_steer == 0.0 and not reverse and self._lat_ref is not None:
             eff_steer = float(getattr(self._lat_ref, "_prev_steering", 0.0))
 
-        return super().compute(
+        # 1. BUG 1 FIX: MetaCar physically resets gearbox to 1st gear upon entering PARKING.
+        #    Clear `_ever_in_high_gear` so `core` enables `ht_1st_slope` + `gear_shift_hill_hold`
+        #    instead of blasting 2nd-gear slope feedforward (0.243..0.350 -> +17.25 m/s^2 slam!).
+        if self._high_torque_1st_gear and (
+            eff_gear == GearMode.PARKING
+            or (self._saw_cmd_parking and eff_gear is None and abs(ego_speed) < 0.15)
+        ):
+            self.reset_for_parked_relaunch()
+        elif eff_gear == GearMode.DRIVE or (eff_gear is None and not self._saw_cmd_parking):
+            self._post_parking_guard_time = max(0.0, self._post_parking_guard_time - dt_eff)
+
+        prev_th_before = self._prev_throttle
+        want_drive = (
+            not reverse
+            and not force_hold
+            and (stop_distance is None or stop_distance > 0.45)
+            and (eff_lim is None or eff_lim > 0.35)
+        )
+
+        # 2. DISCOVERY B FIX: Detect & preserve confirmed 2nd gear below 3.0 m/s
+        #    (base `super().compute()` line 467 unconditionally clears `_in_high_gear` for v < 3.0!).
+        if reverse or force_hold or eff_gear == GearMode.PARKING or not self._ever_in_high_gear:
+            self._confirmed_2nd_gear_low_v = False
+            self._low_v_2nd_confirm_time = 0.0
+        elif self._high_torque_1st_gear and ego_speed < 4.5 and (
+            (prev_th_before <= 0.026 and self._inst_accel > 2.6) or self._inst_accel > 3.6
+        ):
+            # High-torque 1st-gear bite observed -> un-latch immediately for guaranteed TC safety
+            self._confirmed_2nd_gear_low_v = False
+            self._in_high_gear = False
+            self._low_v_2nd_confirm_time = 0.0
+
+        if (
+            self._high_torque_1st_gear
+            and self._ever_in_high_gear
+            and not self._in_high_gear
+            and not self._confirmed_2nd_gear_low_v
+            and self._post_parking_guard_time <= 0.0
+            and eff_gear in (None, GearMode.DRIVE)
+            and self._prev_brake <= 0.0
+            and want_drive
+            and slope_rad < 0.04
+            and 0.0 <= ego_speed < 4.75
+            and prev_th_before >= 0.012
+            and abs(self._estimated_accel) < 0.45
+            and abs(self._inst_accel) < 0.65
+            and (eff_th is None or eff_th >= 0.010)
+        ):
+            self._low_v_2nd_confirm_time += dt_eff
+            if self._low_v_2nd_confirm_time >= 0.25:
+                self._confirmed_2nd_gear_low_v = True
+                self._low_v_2nd_confirm_time = 0.0
+        else:
+            self._low_v_2nd_confirm_time = max(0.0, self._low_v_2nd_confirm_time - 2.0 * dt_eff)
+
+        out = super().compute(
             ego_speed=ego_speed,
             dt=dt,
             speed_limit_mps=eff_lim,
@@ -567,6 +890,226 @@ class _TelemetryAwareRobustLon(RobustLongitudinalController):
             actual_throttle=eff_th,
             actual_brake=eff_br,
         )
+
+        self._saw_cmd_parking = out.gear == GearMode.PARKING
+        if out.gear == GearMode.PARKING:
+            if self._high_torque_1st_gear:
+                self.reset_for_parked_relaunch()
+            return out
+
+        # 3. BUG 1b FIX: Steep uphill (> 11.5 deg, e.g. 15 deg SlopeParking -> TJunction) 1st-gear pull-up
+        #    Base `core` clamps `cap_1st_slope <= 0.0126` (calibrated for 10.4 deg); on 15 deg
+        #    (g*sin15 = 2.54 m/s^2, 1st-gear gain ~150 m/s^2/th), gravity balance needs ~0.017..0.024.
+        if (
+            self._high_torque_1st_gear
+            and not self._ever_in_high_gear
+            and not self._in_high_gear
+            and not reverse
+            and not force_hold
+            and want_drive
+            and slope_rad > math.radians(11.5)
+            and out.gear == GearMode.DRIVE
+            and eff_gear in (None, GearMode.DRIVE)
+            and out.brake <= 0.0
+            and ego_speed < 4.8
+            and out.target_speed > ego_speed + 0.15
+        ):
+            a_grav = self.cfg.gravity * math.sin(slope_rad)
+            steep_floor = clamp(0.0066 * a_grav, 0.012, 0.0185)
+            steep_cap = clamp(0.0104 * a_grav, 0.014, 0.0265)
+            if ego_speed > 4.25:
+                # Hold below the shift point until the grade eases.
+                th_slope = min(steep_cap, steep_floor + 0.0025)
+            elif self._inst_accel > 2.6 or self._estimated_accel > 2.2:
+                th_slope = min(out.throttle, prev_th_before * 0.85, steep_floor)
+            elif self._inst_accel > 2.0 or self._estimated_accel > 1.7:
+                th_slope = min(out.throttle, steep_floor)
+            elif self._inst_accel < 1.20 and self._estimated_accel < 1.20:
+                seed = max(out.throttle, prev_th_before, steep_floor * 0.80)
+                th_slope = clamp(seed + 0.036 * dt_eff, out.throttle, steep_cap)
+            else:
+                th_slope = min(max(out.throttle, prev_th_before), steep_cap)
+            self._sync_throttle(out, th_slope)
+            self._accel_throttle_cmd = clamp(th_slope, 0.0, steep_cap)
+
+        # 3b. Hard post-PARKING launch throttle clamp: makes 0.243..0.350 1st-gear slams impossible
+        if (
+            self._high_torque_1st_gear
+            and self._post_parking_guard_time > 0.0
+            and not self._in_high_gear
+            and not reverse
+            and out.gear == GearMode.DRIVE
+            and ego_speed < 4.5
+        ):
+            if eff_gear is not None and eff_gear != GearMode.DRIVE:
+                guard_ceil = 0.0
+            else:
+                guard_ceil = 0.032 if slope_rad > math.radians(8.0) else 0.018
+            if out.throttle > guard_ceil:
+                self._sync_throttle(out, guard_ceil)
+                self._accel_throttle_cmd = min(self._accel_throttle_cmd, guard_ceil)
+
+        # 4. BUG 2A FIX: 4.78 m/s 1st-gear rev-limiter STM upshift (fixes ContinuousTurn 174.9s trap!)
+        #    Real MetaCar 1st-gear rev limiter at cTh=0.045 sits at 4.784 m/s (< core's 4.82 m/s!).
+        self._rl_cooldown = max(0.0, self._rl_cooldown - dt_eff)
+        rl_eligible = (
+            self._high_torque_1st_gear
+            and not self._in_high_gear
+            and not self._confirmed_2nd_gear_low_v
+            and not self.disable_kickdown_probe
+            and not self.low_rate_mode
+            and dt_eff <= 0.085
+            and not reverse
+            and not force_hold
+            and slope_rad < 0.04
+            and out.gear == GearMode.DRIVE
+            and out.brake <= 0.0
+            and out.target_speed > 5.15
+            and abs(eff_steer) < 0.35
+            and (stop_distance is None or stop_distance > 14.0)
+            and (lead_distance is None or lead_distance > 18.0)
+        )
+        if self._rl_stm_stage == 0:
+            if (
+                rl_eligible
+                and self._shift_stage == ShiftStage.IDLE
+                and self._rl_cooldown <= 0.0
+                and 4.72 <= ego_speed <= 4.86
+                and abs(self._estimated_accel) < 0.25
+                and abs(self._inst_accel) < 0.35
+                and prev_th_before >= 0.024
+            ):
+                self._rl_plateau_time += dt_eff
+                if self._rl_plateau_time >= 0.18:
+                    self._rl_stm_stage = 1
+                    self._rl_stm_frames = 0
+                    self._rl_plateau_time = 0.0
+            else:
+                self._rl_plateau_time = max(0.0, self._rl_plateau_time - 2.0 * dt_eff)
+
+        if self._rl_stm_stage == 1:  # KICK (2 frames @ 1.000, matching clean f=6467..6468 shift)
+            if not rl_eligible or ego_speed < 4.66 or self._inst_accel > 0.50:
+                if self._rl_stm_frames == 0:
+                    self._rl_stm_stage = 0
+                    self._rl_cooldown = 0.35
+                else:
+                    self._rl_stm_stage = 2
+                    self._rl_stm_frames = 0
+                    self._sync_throttle(out, 0.0)
+                    out.shift_stage = ShiftStage.TORQUE_CUT
+            else:
+                self._rl_stm_frames += 1
+                self._sync_throttle(out, 1.0)
+                out.brake = 0.0
+                out.shift_stage = ShiftStage.KICK
+                if self._rl_stm_frames >= 2:
+                    self._rl_stm_stage = 2
+                    self._rl_stm_frames = 0
+        elif self._rl_stm_stage == 2:  # TORQUE_CUT (4 frames @ 0.000)
+            self._rl_stm_frames += 1
+            if out.brake <= 0.0:
+                self._sync_throttle(out, 0.0)
+            out.shift_stage = ShiftStage.TORQUE_CUT
+            if out.brake > 0.0:
+                self._rl_stm_stage = 0
+                self._rl_cooldown = 0.5
+            elif self._rl_stm_frames >= 4 and self._inst_accel < 2.2:
+                if ego_speed > 5.15 and self._inst_accel > 0.35:
+                    self._in_high_gear = True
+                    self._ever_in_high_gear = True
+                    self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.075)
+                    self._rl_stm_stage = 0
+                else:
+                    self._rl_stm_stage = 3
+                    self._rl_stm_frames = 0
+        elif self._rl_stm_stage == 3:  # VERIFY (rev-matched 2nd-gear probe)
+            self._rl_stm_frames += 1
+            if not rl_eligible or out.brake > 0.0:
+                self._rl_stm_stage = 0
+                self._rl_cooldown = 0.35
+            elif self._inst_accel >= 3.2 and ego_speed < 4.82:
+                # 1st gear re-engaged -> abort cleanly without latching high gear
+                self._sync_throttle(out, 0.0)
+                self._accel_throttle_cmd = 0.015
+                self._rl_stm_stage = 0
+                self._rl_cooldown = 1.0
+            elif ego_speed > 5.05 or (
+                self._rl_stm_frames >= 4 and ego_speed >= 4.78 and 0.45 <= self._inst_accel < 3.0
+            ):
+                self._in_high_gear = True
+                self._ever_in_high_gear = True
+                self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.065)
+                self._rl_stm_stage = 0
+                out.shift_stage = ShiftStage.IDLE
+            else:
+                verify_th = 0.055 if ego_speed >= 4.78 else 0.038
+                self._sync_throttle(out, verify_th)
+                out.shift_stage = ShiftStage.VERIFY
+                if self._rl_stm_frames >= 18:
+                    self._rl_stm_stage = 0
+                    self._rl_cooldown = 0.5
+
+        # 5. DISCOVERY B FIX (post-super): Smooth closed-loop 2nd-gear acceleration below 3.0 m/s
+        #    Eliminates 11-18 s low-speed crawls after turns/red-lights without risking 1st-gear spikes!
+        if (
+            self._confirmed_2nd_gear_low_v
+            and self._rl_stm_stage == 0
+            and want_drive
+            and out.gear == GearMode.DRIVE
+            and out.brake <= 0.0
+            and not reverse
+            and not force_hold
+            and slope_rad < 0.04
+        ):
+            if ego_speed < 3.10 and out.target_speed > ego_speed + 0.25:
+                if self._inst_accel > 2.6 or self._estimated_accel > 2.3:
+                    th_2nd = max(0.0, prev_th_before * 0.55)
+                else:
+                    a_des = clamp(0.65 * (out.target_speed - ego_speed), 0.5, 2.0)
+                    a_meas = max(self._estimated_accel, 0.85 * self._inst_accel) if self._inst_accel > 0.0 else self._estimated_accel
+                    th_2nd = clamp(max(out.throttle, prev_th_before) + 0.22 * (a_des - a_meas) * dt_eff, out.throttle, 0.22)
+                    th_2nd = min(th_2nd, prev_th_before + 0.45 * dt_eff)
+                    if eff_th is not None:
+                        th_2nd = min(th_2nd, max(eff_th + 0.12, 0.14))
+                self._sync_throttle(out, th_2nd)
+                self._accel_throttle_cmd = max(self._accel_throttle_cmd, th_2nd)
+                self._in_high_gear = True
+            elif ego_speed >= 3.10:
+                self._in_high_gear = True
+                self._confirmed_2nd_gear_low_v = False
+
+        # 6. BUG 2B FIX: 2nd-gear cornering CRUISE drag compensation
+        #    Prevents 5-10 s speed sag (-0.8..-1.2 m/s below v_target) in sustained CircularTurn arcs!
+        if (
+            self._high_torque_1st_gear
+            and (self._in_high_gear or self._confirmed_2nd_gear_low_v)
+            and self._rl_stm_stage == 0
+            and out.state == LongitudinalState.CRUISE
+            and out.gear == GearMode.DRIVE
+            and out.brake <= 0.0
+            and not reverse
+            and not force_hold
+            and slope_rad < 0.04
+            and (stop_distance is None or stop_distance > 12.0)
+        ):
+            v_err = out.target_speed - ego_speed
+            if v_err > 0.08 and self._estimated_accel < 0.35 and self._inst_accel < 0.70:
+                corner_th = clamp(0.024 + 0.085 * abs(eff_steer) + 0.065 * v_err, out.throttle, 0.16)
+                corner_th = min(corner_th, max(out.throttle, prev_th_before + 0.30 * dt_eff))
+                if eff_th is not None:
+                    corner_th = min(corner_th, max(eff_th + 0.10, 0.12))
+                if corner_th > out.throttle:
+                    self._sync_throttle(out, corner_th)
+                    self._accel_throttle_cmd = max(self._accel_throttle_cmd, corner_th)
+
+        # Final hard invariants: speed-limit cap & strict throttle/brake mutual exclusion
+        if eff_lim is not None and not reverse and not force_hold and out.gear == GearMode.DRIVE:
+            if ego_speed >= eff_lim - 0.10 and out.throttle > 0.0 and self._rl_stm_stage != 1:
+                self._sync_throttle(out, 0.0)
+        if out.throttle > 0.0 and out.brake > 0.0:
+            self._sync_throttle(out, 0.0)
+
+        return out
 
 
 class SlopeFollowStopController(BaseSceneController):
@@ -918,6 +1461,48 @@ class ContinuousCrossroadController(CrossroadController):
         )
 
 
+def _trajectory_obb_clear(
+    cand_path: ReferencePath,
+    s_len: float,
+    ego_len: float,
+    ego_w: float,
+    obstacles: Sequence,
+    ego_x: float,
+    ego_y: float,
+    min_clearance: float = 0.38,
+) -> bool:
+    """Verify 2D OBB clearance along a candidate lane-change / overtake S-curve."""
+    n_samples = max(6, int(math.ceil(min(s_len + 3.0, cand_path.total_length) / 1.25)))
+    obs_obbs: list[OBB2D] = []
+    for obs in obstacles:
+        if obs.type in _NON_BLOCKING_LC_TYPES:
+            continue
+        if math.hypot(float(obs.pos_x) - ego_x, float(obs.pos_y) - ego_y) > s_len + 16.0:
+            continue
+        obs_obbs.append(
+            OBB2D(
+                cx=float(obs.pos_x),
+                cy=float(obs.pos_y),
+                yaw=metacar_ori_z_to_yaw(float(obs.ori_z)),
+                length=max(float(obs.length), 0.7),
+                width=max(float(obs.width), 0.7),
+            )
+        )
+    if not obs_obbs:
+        return True
+
+    start = cand_path.project(ego_x, ego_y).s
+    check_end = min(start + s_len + 2.0, cand_path.total_length)
+    for i in range(n_samples + 1):
+        sq = start + (check_end - start) * (i / n_samples)
+        px, py, _, ph, _, _ = cand_path.sample_at_s(sq)
+        ego_obb = OBB2D(cx=px, cy=py, yaw=ph, length=ego_len, width=ego_w)
+        for o_obb in obs_obbs:
+            if obb_distance(ego_obb, o_obb) < min_clearance:
+                return False
+    return True
+
+
 class ContinuousLaneChangeController(LaneChangeController):
     """Continuous-scene LaneChangeController supporting dense/tight-gap obstacles & short zones (Scene 5)."""
 
@@ -958,34 +1543,16 @@ class ContinuousLaneChangeController(LaneChangeController):
         min_clearance: float = 0.38,
     ) -> bool:
         """Verify 2D OBB clearance along the entire candidate lane-change S-curve."""
-        n_samples = max(6, int(math.ceil(min(s_len + 3.0, cand_path.total_length) / 1.5)))
-        obs_obbs: list[OBB2D] = []
-        for obs in obstacles:
-            if obs.type in _NON_BLOCKING_LC_TYPES:
-                continue
-            if math.hypot(float(obs.pos_x) - ego_x, float(obs.pos_y) - ego_y) > s_len + 14.0:
-                continue
-            obs_obbs.append(
-                OBB2D(
-                    cx=float(obs.pos_x),
-                    cy=float(obs.pos_y),
-                    yaw=metacar_ori_z_to_yaw(float(obs.ori_z)),
-                    length=max(float(obs.length), 0.7),
-                    width=max(float(obs.width), 0.7),
-                )
-            )
-        if not obs_obbs:
-            return True
-
-        check_end = min(s_len + 2.0, cand_path.total_length)
-        for i in range(1, n_samples + 1):
-            sq = check_end * (i / n_samples)
-            px, py, _, ph, _, _ = cand_path.sample_at_s(sq)
-            ego_obb = OBB2D(cx=px, cy=py, yaw=ph, length=ego_len, width=ego_w)
-            for o_obb in obs_obbs:
-                if obb_distance(ego_obb, o_obb) < min_clearance:
-                    return False
-        return True
+        return _trajectory_obb_clear(
+            cand_path=cand_path,
+            s_len=s_len,
+            ego_len=ego_len,
+            ego_w=ego_w,
+            obstacles=obstacles,
+            ego_x=ego_x,
+            ego_y=ego_y,
+            min_clearance=min_clearance,
+        )
 
     def _dense_gap_is_safe(
         self,
@@ -1406,6 +1973,836 @@ class ContinuousEmergencyStopController(EmergencyStopController):
         )
 
 
+class ContinuousContinuousTurnController(ContinuousTurnController):
+    """Continuous-scene ContinuousTurnController (e07): faster zero-drift cornering without 175s stall."""
+
+    def __init__(self, config: CoreConfig | None = None) -> None:
+        cfg = config or CoreConfig(
+            vehicle=VehicleConfig(
+                max_speed_mps=60.0 / 3.6,
+                default_cruise_margin_mps=0.8,
+            ),
+            lateral=LateralConfig(
+                k_lookahead=0.42,
+                min_lookahead=2.6,
+                max_lookahead=15.0,
+                k_stanley=0.84,
+                k_heading=0.76,
+                pure_pursuit_weight=0.54,
+                curvature_ff_gain=1.00,
+                max_steer_rate=2.4,
+                lane_border_margin=0.26,
+                border_repulsion_gain=0.28,
+            ),
+            longitudinal=LongitudinalConfig(
+                max_accel_target=3.0,
+                accel_guard_start=2.3,
+                accel_guard_hard=3.2,
+                comfort_decel=1.9,
+                max_lat_accel=2.80,
+            ),
+        )
+        super().__init__(cfg)
+        self.lon_ctrl = _TelemetryAwareRobustLon(self.config.vehicle, self.config.longitudinal)
+        self.lon_ctrl.attach_lateral_ref(self.lat_ctrl)
+
+    def step(
+        self,
+        msg: SimCarMsg,
+        frames: list[CameraFrame],
+        dt: float,
+    ) -> VehicleControl:
+        path = self._ensure_path(msg)
+        pose = msg.pose_gnss
+        ego_x = float(pose.pos_x)
+        ego_y = float(pose.pos_y)
+        ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
+        speed = float(msg.main_vehicle.speed)
+        actual_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+        actual_throttle = float(msg.main_vehicle.throttle) if msg.main_vehicle else None
+        actual_brake = float(msg.main_vehicle.brake) if msg.main_vehicle else None
+        ego_len = float(msg.main_vehicle.length) if msg.main_vehicle.length > 0.5 else self.config.vehicle.length
+
+        lane_match = None
+        if self.static_data and self.static_data.roads:
+            lane_match = match_ego_to_lane(ego_x, ego_y, self.static_data.roads, ego_yaw_rad=ego_yaw)
+
+        lat_out = self.lat_ctrl.compute(
+            ego_x=ego_x,
+            ego_y=ego_y,
+            ego_yaw_rad=ego_yaw,
+            speed=speed,
+            path=path,
+            dt=dt,
+            lane_match=lane_match,
+        )
+
+        lead_dist = None
+        lead_speed = None
+        if msg.obstacles and len(path) >= 2:
+            projected = project_obstacles(msg.obstacles, path, lat_out.path_s, speed, ego_length=ego_len)
+            lead = find_lead_vehicle(projected, speed, ego_length=ego_len, cfg=self.config.perception)
+            if lead is not None:
+                lead_dist = lead.gap
+                lead_speed = lead.lead_speed
+
+        abs_v = abs(speed)
+        lookahead_m = max(13.0, 2.2 * abs_v, (abs_v * abs_v) / 5.2)
+        s_end = min(lat_out.path_s + lookahead_m, path.total_length)
+        max_curv = path.max_abs_curvature_ahead(lat_out.path_s, s_end)
+        _, _, _, _, _, slope_rad = path.sample_at_s(lat_out.path_s)
+
+        lon_out = self.lon_ctrl.compute(
+            ego_speed=speed,
+            dt=dt,
+            speed_limit_mps=min(self.config.vehicle.max_speed_mps, _CONTINUOUS_DEFAULT_SPEED_CAP_MPS),
+            max_abs_curvature=max_curv,
+            lead_distance=lead_dist,
+            lead_speed=lead_speed,
+            slope_rad=slope_rad,
+            steering_cmd=lat_out.steering,
+            actual_gear=actual_gear,
+            actual_throttle=actual_throttle,
+            actual_brake=actual_brake,
+        )
+
+        return VehicleControl(
+            throttle=lon_out.throttle,
+            brake=lon_out.brake,
+            steering=lat_out.steering,
+            gear=lon_out.gear,
+        )
+
+
+class ContinuousCircularTurnController(CircularTurnController):
+    """Continuous-scene CircularTurnController (e08): eliminates 200s timeout while keeping zero lane crossing."""
+
+    def __init__(self, config: CoreConfig | None = None) -> None:
+        cfg = config or CoreConfig(
+            vehicle=VehicleConfig(
+                max_speed_mps=60.0 / 3.6,
+                default_cruise_margin_mps=0.8,
+            ),
+            lateral=LateralConfig(
+                k_lookahead=0.40,
+                min_lookahead=2.5,
+                max_lookahead=14.5,
+                k_stanley=0.85,
+                k_heading=0.76,
+                pure_pursuit_weight=0.52,
+                curvature_ff_gain=1.02,
+                max_steer_rate=2.4,
+                lane_border_margin=0.26,
+                border_repulsion_gain=0.28,
+            ),
+            longitudinal=LongitudinalConfig(
+                max_accel_target=3.0,
+                accel_guard_start=2.3,
+                accel_guard_hard=3.2,
+                comfort_decel=1.9,
+                max_lat_accel=7.8,
+            ),
+        )
+        super().__init__(cfg)
+        self.lon_ctrl = _TelemetryAwareRobustLon(self.config.vehicle, self.config.longitudinal)
+        self.lon_ctrl.attach_lateral_ref(self.lat_ctrl)
+
+    def step(
+        self,
+        msg: SimCarMsg,
+        frames: list[CameraFrame],
+        dt: float,
+    ) -> VehicleControl:
+        path = self._ensure_path(msg)
+        pose = msg.pose_gnss
+        ego_x = float(pose.pos_x)
+        ego_y = float(pose.pos_y)
+        ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
+        speed = float(msg.main_vehicle.speed)
+        actual_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+        actual_throttle = float(msg.main_vehicle.throttle) if msg.main_vehicle else None
+        actual_brake = float(msg.main_vehicle.brake) if msg.main_vehicle else None
+        ego_len = float(msg.main_vehicle.length) if msg.main_vehicle.length > 0.5 else self.config.vehicle.length
+
+        lane_match = None
+        if self.static_data and self.static_data.roads:
+            lane_match = match_ego_to_lane(ego_x, ego_y, self.static_data.roads, ego_yaw_rad=ego_yaw)
+
+        lat_out = self.lat_ctrl.compute(
+            ego_x=ego_x,
+            ego_y=ego_y,
+            ego_yaw_rad=ego_yaw,
+            speed=speed,
+            path=path,
+            dt=dt,
+            lane_match=lane_match,
+        )
+
+        lead_dist = None
+        lead_speed = None
+        if msg.obstacles and len(path) >= 2:
+            projected = project_obstacles(msg.obstacles, path, lat_out.path_s, speed, ego_length=ego_len)
+            lead = find_lead_vehicle(projected, speed, ego_length=ego_len, cfg=self.config.perception)
+            if lead is not None:
+                lead_dist = lead.gap
+                lead_speed = lead.lead_speed
+
+        abs_v = abs(speed)
+        lookahead_m = max(12.0, 2.3 * abs_v, (abs_v * abs_v) / 5.2)
+        s_end = min(lat_out.path_s + lookahead_m, path.total_length)
+        max_curv = path.max_abs_curvature_ahead(lat_out.path_s, s_end)
+        _, _, _, _, _, slope_rad = path.sample_at_s(lat_out.path_s)
+
+        lon_out = self.lon_ctrl.compute(
+            ego_speed=speed,
+            dt=dt,
+            speed_limit_mps=min(self.config.vehicle.max_speed_mps, _CONTINUOUS_DEFAULT_SPEED_CAP_MPS),
+            max_abs_curvature=max_curv,
+            lead_distance=lead_dist,
+            lead_speed=lead_speed,
+            slope_rad=slope_rad,
+            steering_cmd=lat_out.steering,
+            actual_gear=actual_gear,
+            actual_throttle=actual_throttle,
+            actual_brake=actual_brake,
+        )
+
+        return VehicleControl(
+            throttle=lon_out.throttle,
+            brake=lon_out.brake,
+            steering=lat_out.steering,
+            gear=lon_out.gear,
+        )
+
+
+class ContinuousComplexOvertakeController(ComplexOvertakeController):
+    """Continuous-scene ComplexOvertakeController (e15): resolves staggered-obstacle deadlock (Scene 5 Seg 10)."""
+
+    def __init__(self, config: CoreConfig | None = None) -> None:
+        cfg = config
+        if cfg is None:
+            cfg = CoreConfig()
+            cfg.vehicle.max_speed_mps = 60.0 / 3.6
+            cfg.lateral.k_lookahead = 0.50
+            cfg.lateral.min_lookahead = 2.8
+            cfg.lateral.k_stanley = 0.72
+            cfg.lateral.k_heading = 0.65
+            cfg.lateral.pure_pursuit_weight = 0.55
+            cfg.lateral.curvature_ff_gain = 0.95
+            cfg.lateral.lane_border_margin = 0.28
+            cfg.longitudinal.max_lat_accel = 2.2
+            cfg.perception.lane_change_front_gap = 7.5
+            cfg.perception.lane_change_rear_gap = 9.5
+            cfg.perception.lane_change_ttc_min = 2.4
+        super().__init__(cfg)
+        self.lon_ctrl = _TelemetryAwareRobustLon(self.config.vehicle, self.config.longitudinal)
+        self.lon_ctrl.attach_lateral_ref(self.lat_ctrl)
+        self._planned_s_trans: float = 14.0
+        self._state_wait_time: float = 0.0
+
+    def on_start(self, static_data: SceneStaticData) -> None:
+        super().on_start(static_data)
+        self._planned_s_trans = 14.0
+        self._state_wait_time = 0.0
+
+    def _adaptive_gap_and_path(
+        self,
+        projected_cur: list,
+        direction: int,
+        target_offset_d: float,
+        ego_base_s: float,
+        ego_base_d: float,
+        rem_route: float,
+        speed: float,
+        ego_len: float,
+        ego_w: float,
+        obstacles: Sequence,
+        ego_x: float,
+        ego_y: float,
+        min_clearance: float = 0.38,
+    ) -> tuple[ReferencePath | None, float]:
+        """Adaptive gap + 2D OBB trajectory search for staggered stationary/slow vehicles.
+
+        Preserves strict safety margins against faster approaching rear traffic while allowing
+        clean weaves past stationary cars separated by < 25 m (where fixed rear_gap=9.5m deadlocks).
+        """
+        assert self.base_path is not None
+        target_d_rel = float(direction) * self._lane_width
+        half_band = 0.55 * self._lane_width
+
+        for po in projected_cur:
+            if not (po.is_vehicle or po.is_vulnerable or po.is_static_hazard):
+                continue
+            if abs(po.d - target_d_rel) > half_band:
+                continue
+            half_sum = 0.5 * (ego_len + max(float(po.obstacle.length), 0.8))
+            is_stationary = abs(po.lon_speed) < 0.6
+            is_slower = po.lon_speed < max(speed - 0.5, 1.5)
+            if po.rel_s >= 0.0:
+                gap = po.rel_s - half_sum
+                req_front = (
+                    max(2.2, 0.30 * max(speed, 0.0) + 1.2)
+                    if is_stationary
+                    else max(4.0, 0.55 * max(speed, 0.0) + 2.2)
+                )
+                if gap < req_front:
+                    return None, 0.0
+                closing = speed - po.lon_speed
+                if closing > 0.25 and (gap / closing) < (1.2 if is_stationary else 1.8):
+                    return None, 0.0
+            else:
+                gap = (-po.rel_s) - half_sum
+                if is_stationary:
+                    req_rear = 1.8
+                elif is_slower:
+                    req_rear = max(3.0, 0.35 * max(po.lon_speed, 0.0) + 1.8)
+                else:
+                    req_rear = max(6.5, 0.65 * max(po.lon_speed, 0.0) + 2.5)
+                # Beside a parked car, bumper separation alone cannot tell
+                # whether the lane change is safe. Check the swept bodies below.
+                if gap < req_rear and not is_stationary:
+                    return None, 0.0
+                closing = po.lon_speed - speed
+                if closing > 0.20:
+                    ttc_req = 1.6 if is_slower else 2.2
+                    if (gap / closing) < ttc_req:
+                        return None, 0.0
+
+        nom_s = max(10.5, min(24.0, max(speed, 4.0) * 2.2, max(8.5, 0.65 * rem_route)))
+        cand_s_list: list[float] = []
+        for s_val in (nom_s, 14.0, 11.5, 10.0, 9.0, 8.0):
+            if s_val <= nom_s + 0.5 and (not cand_s_list or abs(s_val - cand_s_list[-1]) > 0.4):
+                cand_s_list.append(s_val)
+
+        for s_cand in cand_s_list:
+            cand = generate_lateral_offset_path(
+                base_path=self.base_path,
+                s_start=ego_base_s,
+                s_transition=s_cand,
+                target_d=target_offset_d,
+                start_d=ego_base_d,
+                s_hold=max(rem_route, 60.0),
+                s_return=None,
+                lane_match=None,
+            )
+            if _trajectory_obb_clear(
+                cand,
+                s_len=s_cand,
+                ego_len=ego_len,
+                ego_w=ego_w,
+                obstacles=obstacles,
+                ego_x=ego_x,
+                ego_y=ego_y,
+                min_clearance=min_clearance,
+            ):
+                return _FastReferencePath.from_reference_path(cand), s_cand
+        return None, 0.0
+
+    def step(
+        self,
+        msg: SimCarMsg,
+        frames: list[CameraFrame],
+        dt: float,
+    ) -> VehicleControl:
+        if self.base_path is None or len(self.base_path) < 2:
+            self.base_path = _FastReferencePath.from_reference_path(
+                extract_reference_path(msg, self.static_data, spacing=0.5, smooth_window=5)
+            )
+            self.active_path = self.base_path
+        if self.base_path is None or len(self.base_path) < 2:
+            return VehicleControl(throttle=0.0, brake=0.5, steering=0.0)
+
+        dt_eff = max(dt, 1e-3)
+        if self._cooldown_sec > 0.0:
+            self._cooldown_sec = max(0.0, self._cooldown_sec - dt_eff)
+
+        pose = msg.pose_gnss
+        ego_x = float(pose.pos_x)
+        ego_y = float(pose.pos_y)
+        ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
+        speed = float(msg.main_vehicle.speed)
+        actual_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+        actual_throttle = float(msg.main_vehicle.throttle) if msg.main_vehicle else None
+        actual_brake = float(msg.main_vehicle.brake) if msg.main_vehicle else None
+        ego_len = float(msg.main_vehicle.length) if msg.main_vehicle.length > 0.5 else self.config.vehicle.length
+        ego_w = float(msg.main_vehicle.width) if msg.main_vehicle.width > 0.5 else self.config.vehicle.width
+
+        roads = self.static_data.roads if self.static_data else []
+        lane_match = match_ego_to_lane(ego_x, ego_y, roads, ego_yaw_rad=ego_yaw) if roads else None
+        if lane_match is not None and lane_match.lane.width >= 2.8:
+            self._lane_width = float(lane_match.lane.width)
+
+        base_proj = self.base_path.project(ego_x, ego_y)
+        ego_base_s = base_proj.s
+        ego_base_d = base_proj.d
+        rem_route = self.base_path.total_length - ego_base_s
+
+        sign_limit = parse_speed_limit_signs(msg.obstacles, path=self.base_path, ego_s=ego_base_s, lookahead=80.0)
+        if sign_limit is not None:
+            self._active_speed_limit = sign_limit
+
+        v_cap = min(
+            self._active_speed_limit if self._active_speed_limit is not None else self.config.vehicle.max_speed_mps,
+            _CONTINUOUS_DEFAULT_SPEED_CAP_MPS,
+        )
+        v_cruise_nom = v_cap - self.config.vehicle.default_cruise_margin_mps
+
+        projected_base = project_obstacles(
+            msg.obstacles,
+            path=self.base_path,
+            ego_s=ego_base_s,
+            ego_speed=speed,
+            ego_length=ego_len,
+        )
+        lead_base = find_lead_vehicle(
+            projected_base,
+            ego_speed=speed,
+            ego_length=ego_len,
+            cfg=self.config.perception,
+        )
+        left_gap = check_adjacent_lane_gap(
+            projected_base,
+            direction=+1,
+            ego_speed=speed,
+            lane_width=self._lane_width,
+            ego_length=ego_len,
+            cfg=self.config.perception,
+        )
+
+        # State transitions
+        if self.state == ComplexOvertakeState.CRUISE_FOLLOW:
+            self._state_wait_time = 0.0
+            lead_stopped = lead_base is not None and lead_base.lead_speed < 1.2 and lead_base.gap < 20.0
+            min_rem_for_overtake = 15.0 if lead_stopped else 22.0
+            trigger_gap = max(18.0, min(28.0, 2.2 * max(speed, 0.0) + 10.0))
+            ready_to_initiate = speed >= 1.0 or (lead_base is not None and lead_base.gap < 15.0)
+            if (
+                (self._cooldown_sec <= 0.0 or lead_stopped)
+                and lead_base is not None
+                and ready_to_initiate
+                and lead_base.gap < trigger_gap
+                and (lead_base.lead_speed < v_cruise_nom - 1.0 or lead_base.gap < 18.0)
+                and rem_route > min_rem_for_overtake
+            ):
+                self.state = ComplexOvertakeState.WAIT_LEFT_GAP
+                self._gap_stable_time = 0.0
+                self._state_wait_time = 0.0
+                logger.info(
+                    "ContinuousComplexOvertake: CRUISE_FOLLOW -> WAIT_LEFT_GAP (gap=%.1f, lead_v=%.2f, rem=%.1f)",
+                    lead_base.gap,
+                    lead_base.lead_speed,
+                    rem_route,
+                )
+
+        elif self.state == ComplexOvertakeState.WAIT_LEFT_GAP:
+            self._state_wait_time += dt_eff
+            if lead_base is None or lead_base.gap > 45.0 or rem_route <= 14.0:
+                self.state = ComplexOvertakeState.CRUISE_FOLLOW
+                self._gap_stable_time = 0.0
+                self._state_wait_time = 0.0
+            else:
+                left_ok = (
+                    lane_match.left_crossable
+                    if (lane_match is not None and lane_match.projection.distance <= 2.5)
+                    else True
+                )
+                adaptive_path: ReferencePath | None = None
+                adaptive_s = 0.0
+                if left_ok and left_gap.is_safe and lead_base.gap >= 16.0:
+                    self._gap_stable_time += dt_eff
+                elif left_ok and (
+                    (lead_base.lead_speed < 1.5 and lead_base.gap < 20.0)
+                    or self._state_wait_time >= 1.2
+                ):
+                    adaptive_path, adaptive_s = self._adaptive_gap_and_path(
+                        projected_cur=projected_base,
+                        direction=+1,
+                        target_offset_d=self._lane_width,
+                        ego_base_s=ego_base_s,
+                        ego_base_d=ego_base_d,
+                        rem_route=rem_route,
+                        speed=speed,
+                        ego_len=ego_len,
+                        ego_w=ego_w,
+                        obstacles=msg.obstacles,
+                        ego_x=ego_x,
+                        ego_y=ego_y,
+                    )
+                    if adaptive_path is not None:
+                        self._gap_stable_time += dt_eff
+                    else:
+                        self._gap_stable_time = 0.0
+                else:
+                    self._gap_stable_time = 0.0
+
+                if self._gap_stable_time >= 0.15:
+                    self._target_offset_d = self._lane_width
+                    if adaptive_path is not None:
+                        s_trans = adaptive_s
+                        self.active_path = adaptive_path
+                    else:
+                        nom_s = max(11.0, min(26.0, max(speed, 4.0) * 2.3, max(10.0, 0.45 * rem_route)))
+                        if lead_base.gap < 16.0:
+                            cand_p, cand_s = self._adaptive_gap_and_path(
+                                projected_cur=projected_base,
+                                direction=+1,
+                                target_offset_d=self._target_offset_d,
+                                ego_base_s=ego_base_s,
+                                ego_base_d=ego_base_d,
+                                rem_route=rem_route,
+                                speed=speed,
+                                ego_len=ego_len,
+                                ego_w=ego_w,
+                                obstacles=msg.obstacles,
+                                ego_x=ego_x,
+                                ego_y=ego_y,
+                            )
+                            if cand_p is not None:
+                                s_trans = cand_s
+                                self.active_path = cand_p
+                            else:
+                                s_trans = nom_s
+                                self.active_path = _FastReferencePath.from_reference_path(
+                                    generate_lateral_offset_path(
+                                        base_path=self.base_path,
+                                        s_start=ego_base_s,
+                                        s_transition=s_trans,
+                                        target_d=self._target_offset_d,
+                                        start_d=ego_base_d,
+                                        s_hold=max(rem_route, 60.0),
+                                        s_return=None,
+                                        lane_match=None,
+                                    )
+                                )
+                        else:
+                            s_trans = nom_s
+                            self.active_path = _FastReferencePath.from_reference_path(
+                                generate_lateral_offset_path(
+                                    base_path=self.base_path,
+                                    s_start=ego_base_s,
+                                    s_transition=s_trans,
+                                    target_d=self._target_offset_d,
+                                    start_d=ego_base_d,
+                                    s_hold=max(rem_route, 60.0),
+                                    s_return=None,
+                                    lane_match=None,
+                                )
+                            )
+                    self._planned_s_trans = s_trans
+                    self._lc_end_s = ego_base_s + s_trans
+                    self._gap_stable_time = 0.0
+                    self._state_wait_time = 0.0
+                    self.lat_ctrl.reset(keep_calibration=True)
+                    self.state = ComplexOvertakeState.CHANGE_LEFT
+                    logger.info(
+                        "ContinuousComplexOvertake: WAIT_LEFT_GAP -> CHANGE_LEFT (target_d=%.2f, s_trans=%.1f, adaptive=%s)",
+                        self._target_offset_d,
+                        s_trans,
+                        adaptive_path is not None,
+                    )
+
+        elif self.state == ComplexOvertakeState.CHANGE_LEFT:
+            # A parked car behind us does not close on the car. Avoid
+            # aborting an already checked S-curve solely due to bumper overlap.
+            moving_conflict = any(
+                abs(p.d - self._lane_width) <= 0.55 * self._lane_width
+                and (abs(p.lon_speed) >= 0.6 or p.is_vulnerable)
+                and -30.0 < p.rel_s < 35.0 for p in projected_base
+            )
+            if (ego_base_d < 0.35 * self._lane_width and not left_gap.is_safe and left_gap.min_ttc < 2.0
+                    and (moving_conflict or left_gap.front_gap < 2.2)):
+                self._target_offset_d = 0.0
+                self._abort_to_original_lane(ego_base_s, ego_base_d, rem_route, speed)
+                if self.active_path is not None:
+                    self.active_path = _FastReferencePath.from_reference_path(self.active_path)
+                self._planned_s_trans = max(8.0, self._lc_end_s - ego_base_s)
+                logger.info("ContinuousComplexOvertake: CHANGE_LEFT -> ABORT RETURN_RIGHT")
+            elif abs(ego_base_d - self._target_offset_d) < 0.45 or ego_base_s >= self._lc_end_s + 2.0:
+                self.state = ComplexOvertakeState.PASSING
+                self._gap_stable_time = 0.0
+                self._state_wait_time = 0.0
+                logger.info(
+                    "ContinuousComplexOvertake: CHANGE_LEFT -> PASSING (d=%.2f, rem=%.1f)",
+                    ego_base_d,
+                    rem_route,
+                )
+
+        elif self.state == ComplexOvertakeState.PASSING:
+            self._state_wait_time += dt_eff
+            active_ref = self.active_path if self.active_path is not None else self.base_path
+            proj_active = active_ref.project(ego_x, ego_y)
+            projected_active = project_obstacles(
+                msg.obstacles,
+                path=active_ref,
+                ego_s=proj_active.s,
+                ego_speed=speed,
+                ego_length=ego_len,
+            )
+            lead_in_passing = find_lead_vehicle(
+                projected_active,
+                ego_speed=speed,
+                ego_length=ego_len,
+                cfg=self.config.perception,
+            )
+            # In 3-lane dense traffic, shift into 2nd left lane first if blocked & crossable
+            if (
+                self._target_offset_d < 1.5 * self._lane_width
+                and lead_in_passing is not None
+                and lead_in_passing.gap < 20.0
+                and lead_in_passing.lead_speed < v_cruise_nom - 1.5
+                and rem_route > 30.0
+                and lane_match is not None
+                and lane_match.left_crossable
+            ):
+                left2_gap = check_adjacent_lane_gap(
+                    projected_active,
+                    direction=+1,
+                    ego_speed=speed,
+                    lane_width=self._lane_width,
+                    ego_length=ego_len,
+                    cfg=self.config.perception,
+                )
+                l2_path: ReferencePath | None = None
+                l2_s = 0.0
+                if left2_gap.is_safe:
+                    l2_s = max(11.0, min(24.0, max(speed, 4.0) * 2.2))
+                    l2_path = _FastReferencePath.from_reference_path(
+                        generate_lateral_offset_path(
+                            base_path=self.base_path,
+                            s_start=ego_base_s,
+                            s_transition=l2_s,
+                            target_d=2.0 * self._lane_width,
+                            start_d=ego_base_d,
+                            s_hold=max(rem_route, 60.0),
+                            s_return=None,
+                            lane_match=None,
+                        )
+                    )
+                elif lead_in_passing.lead_speed < 1.5:
+                    l2_path, l2_s = self._adaptive_gap_and_path(
+                        projected_cur=projected_active,
+                        direction=+1,
+                        target_offset_d=2.0 * self._lane_width,
+                        ego_base_s=ego_base_s,
+                        ego_base_d=ego_base_d,
+                        rem_route=rem_route,
+                        speed=speed,
+                        ego_len=ego_len,
+                        ego_w=ego_w,
+                        obstacles=msg.obstacles,
+                        ego_x=ego_x,
+                        ego_y=ego_y,
+                    )
+                if l2_path is not None:
+                    self._target_offset_d = 2.0 * self._lane_width
+                    self.active_path = l2_path
+                    self._planned_s_trans = l2_s
+                    self._lc_end_s = ego_base_s + l2_s
+                    self._gap_stable_time = 0.0
+                    self._state_wait_time = 0.0
+                    self.lat_ctrl.reset(keep_calibration=True)
+                    self.state = ComplexOvertakeState.CHANGE_LEFT
+                    logger.info(
+                        "ContinuousComplexOvertake: PASSING -> CHANGE_LEFT (2nd left lane, target_d=%.2f, s=%.1f)",
+                        self._target_offset_d,
+                        l2_s,
+                    )
+
+            if self.state == ComplexOvertakeState.PASSING:
+                right_gap = check_adjacent_lane_gap(
+                    projected_active,
+                    direction=-1,
+                    ego_speed=speed,
+                    lane_width=self._lane_width,
+                    ego_length=ego_len,
+                    cfg=self.config.perception,
+                )
+                right_ok = (
+                    lane_match.right_crossable
+                    if (lane_match is not None and lane_match.projection.distance <= 2.5)
+                    else True
+                )
+                next_d = max(0.0, self._target_offset_d - self._lane_width)
+                blocked_in_passing = (
+                    lead_in_passing is not None
+                    and lead_in_passing.gap < 26.0
+                    and lead_in_passing.lead_speed < 1.5
+                )
+
+                # Standard clean return check first; adaptive staggered-obstacle check when blocked or near end
+                orig_lane_clear_ahead = right_gap.front_gap >= 10.0 or rem_route < 35.0 or blocked_in_passing
+                adaptive_ret_path: ReferencePath | None = None
+                adaptive_ret_s = 0.0
+                if right_ok and right_gap.is_safe and orig_lane_clear_ahead:
+                    self._gap_stable_time += dt_eff
+                elif right_ok and (blocked_in_passing or rem_route < 36.0 or self._state_wait_time >= 1.2):
+                    adaptive_ret_path, adaptive_ret_s = self._adaptive_gap_and_path(
+                        projected_cur=projected_active,
+                        direction=-1,
+                        target_offset_d=next_d,
+                        ego_base_s=ego_base_s,
+                        ego_base_d=ego_base_d,
+                        rem_route=rem_route,
+                        speed=speed,
+                        ego_len=ego_len,
+                        ego_w=ego_w,
+                        obstacles=msg.obstacles,
+                        ego_x=ego_x,
+                        ego_y=ego_y,
+                    )
+                    if adaptive_ret_path is not None:
+                        self._gap_stable_time += dt_eff
+                    else:
+                        self._gap_stable_time = 0.0
+                else:
+                    self._gap_stable_time = 0.0
+
+                urgent_return = rem_route < 22.0 and right_gap.front_gap > 2.5 and right_gap.rear_gap > 2.0
+                confirm_req = 0.10 if blocked_in_passing else 0.20
+                trigger_return = (
+                    self._gap_stable_time >= confirm_req
+                    or (rem_route < 32.0 and right_ok and right_gap.is_safe)
+                    or (urgent_return and right_ok)
+                )
+                if trigger_return:
+                    ret_path: ReferencePath | None = adaptive_ret_path
+                    s_ret = adaptive_ret_s
+                    if ret_path is None:
+                        # Even on strict right_gap pass, verify OBB clearance against any close passing-lane lead
+                        if lead_in_passing is not None and lead_in_passing.gap < 18.0:
+                            ret_path, s_ret = self._adaptive_gap_and_path(
+                                projected_cur=projected_active,
+                                direction=-1,
+                                target_offset_d=next_d,
+                                ego_base_s=ego_base_s,
+                                ego_base_d=ego_base_d,
+                                rem_route=rem_route,
+                                speed=speed,
+                                ego_len=ego_len,
+                                ego_w=ego_w,
+                                obstacles=msg.obstacles,
+                                ego_x=ego_x,
+                                ego_y=ego_y,
+                            )
+                        if ret_path is None:
+                            s_ret = max(10.0, min(24.0, max(speed, 4.0) * 2.2, max(8.0, 0.70 * rem_route)))
+                            ret_path = _FastReferencePath.from_reference_path(
+                                generate_lateral_offset_path(
+                                    base_path=self.base_path,
+                                    s_start=ego_base_s,
+                                    s_transition=s_ret,
+                                    target_d=next_d,
+                                    start_d=ego_base_d,
+                                    s_hold=max(rem_route, 60.0),
+                                    s_return=None,
+                                    lane_match=None,
+                                )
+                            )
+                    self._target_offset_d = next_d
+                    self.active_path = ret_path
+                    self._planned_s_trans = s_ret
+                    self._lc_end_s = ego_base_s + s_ret
+                    self._gap_stable_time = 0.0
+                    self._state_wait_time = 0.0
+                    self.lat_ctrl.reset(keep_calibration=True)
+                    self.state = ComplexOvertakeState.RETURN_RIGHT
+                    logger.info(
+                        "ContinuousComplexOvertake: PASSING -> RETURN_RIGHT (next_d=%.2f, s_ret=%.1f, rem=%.1f, blocked=%s, rear=%.1f)",
+                        next_d,
+                        s_ret,
+                        rem_route,
+                        blocked_in_passing,
+                        right_gap.rear_gap,
+                    )
+
+        elif self.state == ComplexOvertakeState.RETURN_RIGHT:
+            if abs(ego_base_d - self._target_offset_d) < 0.40 or ego_base_s >= self._lc_end_s + 2.0:
+                if self._target_offset_d > 0.5:
+                    self.state = ComplexOvertakeState.PASSING
+                    self._gap_stable_time = 0.0
+                    self._state_wait_time = 0.0
+                else:
+                    self.active_path = self.base_path
+                    self.lat_ctrl.reset(keep_calibration=True)
+                    self._cooldown_sec = 1.5
+                    self.state = ComplexOvertakeState.CRUISE_FOLLOW
+                    self._state_wait_time = 0.0
+                    logger.info("ContinuousComplexOvertake: RETURN_RIGHT -> CRUISE_FOLLOW (d=%.2f)", ego_base_d)
+
+        track_path = self.active_path if self.active_path is not None else self.base_path
+        guard_match = (
+            lane_match
+            if self.state in (ComplexOvertakeState.CRUISE_FOLLOW, ComplexOvertakeState.WAIT_LEFT_GAP, ComplexOvertakeState.PASSING)
+            else None
+        )
+
+        lat_out = self.lat_ctrl.compute(
+            ego_x=ego_x,
+            ego_y=ego_y,
+            ego_yaw_rad=ego_yaw,
+            speed=speed,
+            path=track_path,
+            dt=dt,
+            lane_match=guard_match,
+        )
+        ego_s = lat_out.path_s
+
+        max_curv = track_path.max_abs_curvature_ahead(ego_s, min(ego_s + 26.0, track_path.total_length))
+        _, _, _, _, _, path_slope = track_path.sample_at_s(ego_s)
+
+        projected_track = project_obstacles(
+            msg.obstacles,
+            path=track_path,
+            ego_s=ego_s,
+            ego_speed=speed,
+            ego_length=ego_len,
+        )
+        lead_lat_margin = (
+            1.15
+            if self.state in (ComplexOvertakeState.CHANGE_LEFT, ComplexOvertakeState.RETURN_RIGHT)
+            else None
+        )
+        lead_track = find_lead_vehicle(
+            projected_track,
+            ego_speed=speed,
+            ego_length=ego_len,
+            cfg=self.config.perception,
+            lateral_margin=lead_lat_margin,
+        )
+        vrus = find_vulnerable_road_users(projected_track, cfg=self.config.perception)
+        stop_dist = max(0.0, vrus[0].rel_s - 0.5 * ego_len - 2.5) if vrus else None
+
+        speed_lim = v_cap
+        if self.state in (ComplexOvertakeState.CHANGE_LEFT, ComplexOvertakeState.RETURN_RIGHT) and self._planned_s_trans < 11.5:
+            speed_lim = min(speed_lim, 5.5)
+
+        lon_out = self.lon_ctrl.compute(
+            ego_speed=speed,
+            dt=dt,
+            speed_limit_mps=speed_lim,
+            max_abs_curvature=max_curv,
+            lead_distance=lead_track.gap if lead_track is not None else None,
+            lead_speed=lead_track.lead_speed if lead_track is not None else None,
+            stop_distance=stop_dist,
+            slope_rad=path_slope,
+            steering_cmd=lat_out.steering,
+            actual_gear=actual_gear,
+            actual_throttle=actual_throttle,
+            actual_brake=actual_brake,
+        )
+
+        left_blinker = self.state in (ComplexOvertakeState.WAIT_LEFT_GAP, ComplexOvertakeState.CHANGE_LEFT)
+        right_blinker = self.state == ComplexOvertakeState.RETURN_RIGHT
+        return VehicleControl(
+            throttle=lon_out.throttle,
+            brake=lon_out.brake,
+            steering=lat_out.steering,
+            gear=lon_out.gear,
+            left_blinker_on=left_blinker,
+            right_blinker_on=right_blinker,
+        )
+
+
 # Ordered from MOST SPECIFIC to MOST GENERAL so compound names always match the exact controller!
 _ELEMENT_MATCH_RULES: tuple[tuple[tuple[str, ...], Type[BaseSceneController]], ...] = (
     # Special continuous-only & compound slope / parking / intersection names first
@@ -1441,6 +2838,9 @@ _ELEMENT_MATCH_RULES: tuple[tuple[tuple[str, ...], Type[BaseSceneController]], .
 
 # Continuous-mode subclass overrides (all are subclasses of their element controller so isinstance() holds!)
 _CONTINUOUS_OVERRIDES: dict[Type[BaseSceneController], Type[BaseSceneController]] = {
+    ContinuousTurnController: ContinuousContinuousTurnController,
+    CircularTurnController: ContinuousCircularTurnController,
+    ComplexOvertakeController: ContinuousComplexOvertakeController,
     CrossroadController: ContinuousCrossroadController,
     LaneChangeController: ContinuousLaneChangeController,
     EmergencyStopController: ContinuousEmergencyStopController,
@@ -1456,6 +2856,13 @@ _PARKING_ELEMENT_CLASSES = (
 _OVERTAKE_ELEMENT_CLASSES = (
     LeftOvertakeController,
     ComplexOvertakeController,
+)
+
+_TRAFFIC_LIGHT_ELEMENT_CLASSES = (
+    CrossroadController,
+    GreenNoEntryController,
+    UnprotectedLeftController,
+    PedestrianRightController,
 )
 
 
@@ -1538,20 +2945,45 @@ def _transfer_plant_and_calibration(
     old_ctrl: BaseSceneController | None,
     new_ctrl: BaseSceneController,
     is_restart: bool = False,
-) -> None:
+    ego_speed: float | None = None,
+    actual_gear: GearMode | None = None,
+) -> str:
     """Transfer learned plant ID & calibration across sub-scenes or clean restarts.
 
-    - Flying sub-scene handoff (`is_restart=False`): transfers FULL TC/ABS/STM/gear/velocity state
-      and full lateral yaw + steering continuity.
-    - True restart/respawn (`is_restart=True`): preserves ONLY learned plant ID (`copy_plant_identification_from`)
-      and lateral yaw convention (`_yaw_sign`, `_yaw_offset`, `_yaw_sign_locked`, `_yaw_offset_initialized`),
-      while resetting dynamic velocity/gear/shift/steering state cleanly for a v=0 respawn!
+    - Flying sub-scene handoff (`is_restart=False`, moving in DRIVE): transfers FULL TC/ABS/STM/gear/velocity
+      state and full lateral yaw + steering continuity.
+    - Parked / stopped handoff (e.g., `上下坡驻车 -> 丁字路口通行` where MetaCar locked `PARKING` gear,
+      physically resetting the transmission back to 1st gear): preserves plant ID & lateral yaw convention
+      while explicitly resetting gear/STM memory via `reset_for_parked_relaunch()` so 2nd-gear slope FF
+      never slams 1st gear!
+    - True restart/respawn (`is_restart=True`): preserves ONLY learned plant ID and lateral yaw convention.
     """
     old_lon = _get_lon_ctrl(old_ctrl)
     new_lon = _get_lon_ctrl(new_ctrl)
+    parked_handoff = (
+        not is_restart
+        and (
+            actual_gear == GearMode.PARKING
+            or (
+                old_lon is not None
+                and (
+                    getattr(old_lon, "_saw_cmd_parking", False)
+                    or (
+                        old_lon.state == LongitudinalState.HOLD
+                        and float(getattr(old_lon, "_prev_brake", 0.0)) >= 0.50
+                        and (ego_speed is None or abs(ego_speed) < 0.30)
+                    )
+                )
+            )
+        )
+    )
+    reset_dynamic = is_restart or parked_handoff
+
     if old_lon is not None and new_lon is not None:
-        if is_restart:
+        if reset_dynamic:
             new_lon.copy_plant_identification_from(old_lon)
+            if isinstance(new_lon, _TelemetryAwareRobustLon):
+                new_lon.reset_for_parked_relaunch()
         elif isinstance(new_lon, RobustLongitudinalController):
             new_lon.copy_full_state_from(old_lon)
         else:
@@ -1569,12 +3001,16 @@ def _transfer_plant_and_calibration(
             ):
                 if hasattr(old_lon, attr) and hasattr(new_lon, attr):
                     setattr(new_lon, attr, getattr(old_lon, attr))
+    elif new_lon is not None and parked_handoff and isinstance(new_lon, _TelemetryAwareRobustLon):
+        new_lon.reset_for_parked_relaunch()
 
     # Also propagate plant-ID to ParkingController's internal lon_ctrl if present
     plon = _get_parking_lon_ctrl(new_ctrl)
     if old_lon is not None and plon is not None:
-        if is_restart:
+        if reset_dynamic:
             plon.copy_plant_identification_from(old_lon)
+            if isinstance(plon, _TelemetryAwareRobustLon):
+                plon.reset_for_parked_relaunch()
         elif isinstance(plon, RobustLongitudinalController):
             plon.copy_full_state_from(old_lon)
         else:
@@ -1587,10 +3023,16 @@ def _transfer_plant_and_calibration(
         for attr in yaw_attrs:
             if hasattr(old_lat, attr) and hasattr(new_lat, attr):
                 setattr(new_lat, attr, getattr(old_lat, attr))
-        if not is_restart:
+        if not reset_dynamic:
             for attr in ("_prev_steering", "_filtered_steer"):
                 if hasattr(old_lat, attr) and hasattr(new_lat, attr):
                     setattr(new_lat, attr, getattr(old_lat, attr))
+
+    if is_restart:
+        return "plant_id_only_restart"
+    if parked_handoff:
+        return "parked_relaunch_reset"
+    return "full_TC_ABS_STM_transferred"
 
 
 class ContinuousSceneController(BaseSceneController):
@@ -1601,6 +3043,8 @@ class ContinuousSceneController(BaseSceneController):
         self._active_name: str = ""
         self._active_ctrl: BaseSceneController | None = None
         self._prev_ego_xy: tuple[float, float] | None = None
+        self._prev_speed: float | None = None
+        self._prev_actual_gear: GearMode | None = None
         self._prev_used_time: float | None = None
         self._prev_steer_out: float = 0.0
 
@@ -1759,11 +3203,18 @@ class ContinuousSceneController(BaseSceneController):
         ego_xy: tuple[float, float] | None = None,
         end_xy: tuple[float, float] | None = None,
         tl_road_ids: tuple[str, ...] = (),
+        ego_speed: float | None = None,
+        actual_gear: GearMode | None = None,
     ) -> None:
         base_cls = resolve_element_controller_cls(sub_scene_name)
         eff_cls = _CONTINUOUS_OVERRIDES.get(base_cls, base_cls)
         new_ctrl = eff_cls()
         _upgrade_lon_ctrl_to_robust(new_ctrl)
+
+        is_parking_ctrl = issubclass(eff_cls, _PARKING_ELEMENT_CLASSES)
+        is_tl_ctrl = issubclass(eff_cls, _TRAFFIC_LIGHT_ELEMENT_CLASSES)
+        use_compact = not is_parking_ctrl
+        need_end_roads = is_parking_ctrl or issubclass(eff_cls, LaneChangeController)
 
         init_sd: Any = self.static_data
         if self._spatial_proxy is not None:
@@ -1792,12 +3243,14 @@ class ContinuousSceneController(BaseSceneController):
             self._active_slice_target_end_xy = slice_tgt_end
 
             if ref_xy is not None:
-                extra_pts = (tgt_end,) if tgt_end is not None else ()
+                extra_pts = (tgt_end,) if (tgt_end is not None and need_end_roads) else ()
+                req_tl = tl_road_ids if is_tl_ctrl else ()
                 self._spatial_proxy.update_roads(
                     ref_xy[0],
                     ref_xy[1],
                     extra_points=extra_pts,
-                    required_road_ids=tl_road_ids,
+                    required_road_ids=req_tl,
+                    use_compact=use_compact,
                     force=True,
                 )
             init_sd = self._spatial_proxy
@@ -1807,13 +3260,21 @@ class ContinuousSceneController(BaseSceneController):
             _upgrade_lon_ctrl_to_robust(new_ctrl)
             _wrap_controller_paths(new_ctrl)
 
-        _transfer_plant_and_calibration(self._active_ctrl, new_ctrl, is_restart=is_restart)
+        eff_speed = ego_speed if ego_speed is not None else self._prev_speed
+        eff_gear = actual_gear if actual_gear is not None else self._prev_actual_gear
+        transfer_tag = _transfer_plant_and_calibration(
+            self._active_ctrl,
+            new_ctrl,
+            is_restart=is_restart,
+            ego_speed=eff_speed,
+            actual_gear=eff_gear,
+        )
         logger.info(
             "ContinuousDispatcher [%s]: '%s' -> %s (%s, route_pts=%d, nearby_roads=%d/%d)",
             reason,
             sub_scene_name,
             eff_cls.__name__,
-            "plant_id_only_restart" if is_restart else "full_TC_ABS_STM_transferred",
+            transfer_tag,
             len(self._spatial_proxy.route) if self._spatial_proxy is not None else 0,
             len(self._spatial_proxy.roads) if self._spatial_proxy is not None else 0,
             self._road_index.total_roads if self._road_index is not None else 0,
@@ -1824,7 +3285,7 @@ class ContinuousSceneController(BaseSceneController):
         # Reset per-sub-scene used_time tracker so switching to a new sub-scene whose timer starts at 0.0
         # never falsely triggers `[auto_restart_detected]` on frame 0!
         self._prev_used_time = None
-        if is_restart:
+        if is_restart or transfer_tag == "parked_relaunch_reset":
             self._prev_steer_out = 0.0
             self._prev_cmd_throttle = 0.0
             self._prev_cmd_brake = 0.0
@@ -1836,6 +3297,8 @@ class ContinuousSceneController(BaseSceneController):
         self._active_name = ""
         self._active_ctrl = None
         self._prev_ego_xy = None
+        self._prev_speed = None
+        self._prev_actual_gear = None
         self._prev_used_time = None
         self._prev_steer_out = 0.0
         self._route_idx_cursor = None
@@ -1859,8 +3322,8 @@ class ContinuousSceneController(BaseSceneController):
         self._spatial_proxy = _SpatialStaticDataProxy(
             static_data,
             self._road_index,
-            query_radius=72.0,
-            refresh_dist=12.0,
+            query_radius=24.0,
+            refresh_dist=5.0,
         )
 
         if static_data.route and len(static_data.route) >= 2:
@@ -1905,16 +3368,17 @@ class ContinuousSceneController(BaseSceneController):
         ego_x: float,
         ego_y: float,
         end_xy: tuple[float, float] | None,
+        is_parking: bool = False,
+        is_tl_scene: bool = False,
     ) -> tuple[SimCarMsg | _FilteredMsgProxy, tuple[str, ...]]:
-        """Filter distant obstacles (> 165 m) & distant traffic-light groups (> 220 m) and extract TL road IDs."""
+        """Filter distant/non-blocking obstacles & distant traffic-light groups (> 220 m) and extract nearby TL road IDs."""
         obs_list = msg.obstacles or []
         tl_groups = msg.traffic_light_groups or []
 
-        # Collect nearby traffic light groups & road IDs
+        # Collect ONLY nearby traffic light groups & their road IDs (never pull in 2 km away TL roads!)
         tl_road_ids_list: list[str] = []
         nearby_tl_groups = tl_groups
         if tl_groups:
-            total_lights = sum(len(g.traffic_lights or ()) for g in tl_groups)
             filt_groups = []
             for grp in tl_groups:
                 lights = grp.traffic_lights or []
@@ -1926,12 +3390,8 @@ class ContinuousSceneController(BaseSceneController):
                             near_grp = True
                     else:
                         near_grp = True
-                    if near_grp and lt.road_id:
-                        tl_road_ids_list.append(str(lt.road_id))
                 if near_grp:
                     filt_groups.append(grp)
-                elif total_lights <= 12:
-                    # Also keep road_id indexed when map has few total signals (negligible cost)
                     for lt in lights:
                         if lt.road_id:
                             tl_road_ids_list.append(str(lt.road_id))
@@ -1939,21 +3399,28 @@ class ContinuousSceneController(BaseSceneController):
 
         tl_road_ids = tuple(sorted(set(tl_road_ids_list)))
 
-        # Spatially filter obstacles (165 m covers lead=80 m, signs=80 m, blockage=132 m, parking=30 m)
         if not obs_list and len(nearby_tl_groups) == len(tl_groups):
             return msg, tl_road_ids
 
-        obs_r2 = 165.0 * 165.0
+        obs_r = 155.0 if is_tl_scene else 115.0
+        obs_r2 = obs_r * obs_r
         end_slot_r2 = 40.0 * 40.0
         nearby_obs = []
         all_kept = True
         for obs in obs_list:
+            otype = obs.type
+            if otype in _ALWAYS_IGNORED_OBS_TYPES:
+                all_kept = False
+                continue
+            if otype == ObstacleType.PARKING_SLOT and not is_parking:
+                all_kept = False
+                continue
             dx = float(obs.pos_x) - ego_x
             dy = float(obs.pos_y) - ego_y
             if dx * dx + dy * dy <= obs_r2:
                 nearby_obs.append(obs)
                 continue
-            if end_xy is not None and obs.type == ObstacleType.PARKING_SLOT:
+            if is_parking and end_xy is not None and otype == ObstacleType.PARKING_SLOT:
                 ex = float(obs.pos_x) - end_xy[0]
                 ey = float(obs.pos_y) - end_xy[1]
                 if ex * ex + ey * ey <= end_slot_r2:
@@ -2045,8 +3512,22 @@ class ContinuousSceneController(BaseSceneController):
             ep = msg.scene_status.end_point
             end_xy = (float(ep.x), float(ep.y))
 
-        # 1. Spatially filter obstacles & traffic lights and determine required TL road IDs
-        step_msg, tl_road_ids = self._filter_msg_spatial(msg, ego_x, ego_y, end_xy)
+        # 1. Spatially filter obstacles & traffic lights and determine required nearby TL road IDs
+        next_cls = (
+            resolve_element_controller_cls(sub_name)
+            if sub_name
+            else (type(self._active_ctrl) if self._active_ctrl is not None else StraightController)
+        )
+        is_parking_scene = issubclass(next_cls, _PARKING_ELEMENT_CLASSES)
+        is_tl_scene = issubclass(next_cls, _TRAFFIC_LIGHT_ELEMENT_CLASSES)
+        step_msg, tl_road_ids = self._filter_msg_spatial(
+            msg,
+            ego_x,
+            ego_y,
+            end_xy,
+            is_parking=is_parking_scene,
+            is_tl_scene=is_tl_scene,
+        )
 
         # 2. Sub-scene sync check BEFORE restart check so a normal msg_sync switch never double-triggers restart
         switched_this_step = bool(sub_name and (self._active_ctrl is None or sub_name != self._active_name))
@@ -2058,6 +3539,8 @@ class ContinuousSceneController(BaseSceneController):
                 ego_xy=ego_xy,
                 end_xy=end_xy,
                 tl_road_ids=tl_road_ids,
+                ego_speed=speed,
+                actual_gear=actual_gear,
             )
 
         # 3. Robust true-restart / teleport detection (immune to high-speed frame drops like dt=0.4s @ 23 m/s!)
@@ -2079,6 +3562,8 @@ class ContinuousSceneController(BaseSceneController):
                 restarted = True
 
         self._prev_ego_xy = ego_xy
+        self._prev_speed = speed
+        self._prev_actual_gear = actual_gear
         self._prev_used_time = used_t
 
         if restarted and self._active_name:
@@ -2089,18 +3574,28 @@ class ContinuousSceneController(BaseSceneController):
                 ego_xy=ego_xy,
                 end_xy=end_xy,
                 tl_road_ids=tl_road_ids,
+                ego_speed=speed,
+                actual_gear=actual_gear,
             )
             self._prev_used_time = used_t
 
-        # 4. Update spatial road proxy in-place for current ego, end_point, and traffic light roads
+        # 4. Update spatial road proxy in-place (compact RDP polylines for driving, raw for parking)
         nearby_road_count = 0
         if self._spatial_proxy is not None:
-            extra_pts = (end_xy,) if end_xy is not None else ()
+            active_is_parking = isinstance(self._active_ctrl, _PARKING_ELEMENT_CLASSES)
+            active_is_tl = isinstance(self._active_ctrl, _TRAFFIC_LIGHT_ELEMENT_CLASSES)
+            need_end_roads = active_is_parking or (
+                isinstance(self._active_ctrl, LaneChangeController)
+                and not getattr(self._active_ctrl, "_initialized_lanes", False)
+            )
+            extra_pts = (end_xy,) if (end_xy is not None and need_end_roads) else ()
+            req_tl = tl_road_ids if active_is_tl else ()
             nearby_road_count = self._spatial_proxy.update_roads(
                 ego_x,
                 ego_y,
                 extra_points=extra_pts,
-                required_road_ids=tl_road_ids,
+                required_road_ids=req_tl,
+                use_compact=not active_is_parking,
             )
 
             # Safety fallback if live end_point disagrees significantly with our sliced route window
@@ -2155,6 +3650,10 @@ class ContinuousSceneController(BaseSceneController):
         assert self._active_ctrl is not None
         for lon_c in (_get_lon_ctrl(self._active_ctrl), _get_parking_lon_ctrl(self._active_ctrl)):
             if isinstance(lon_c, _TelemetryAwareRobustLon):
+                pitch = -wrap_angle(deg_to_rad(float(step_msg.pose_gnss.ori_y)))
+                lon_c._junction_pitch = (
+                    pitch if isinstance(self._active_ctrl, TJunctionController) and pitch <= math.radians(22) else 0.0
+                )
                 lon_c.set_runtime_telemetry(
                     actual_gear=actual_gear,
                     actual_throttle=actual_throttle,

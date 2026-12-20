@@ -223,8 +223,11 @@ class MultiAgentRunner:
                 prev_owner = ""
                 prev_phase = ""
                 step_ms_acc = 0.0
+                rpc_ms_acc = 0.0
                 tick_ms_acc = 0.0
                 win_ticks = 0
+                last_rpc_ms = 0.0
+                cached_obs: dict[str, ScenarioObservation] = {}
 
                 def _is_mission_ended_error(exc: Exception) -> bool:
                     msg = str(exc).lower()
@@ -246,10 +249,67 @@ class MultiAgentRunner:
                     t_prev = now
 
                     try:
-                        task_state = api.get_task_state()
-                        state_list = api.get_vehicle_states()
-                        states = {s.vehicle_id: s for s in state_list}
-                        observations = {vid: api.get_observation(vid) for vid in states}
+                        t_rpc0 = time.monotonic()
+                        if ticks == 0:
+                            task_state = api.get_task_state()
+                            state_list = api.get_vehicle_states()
+                            states = {s.vehicle_id: s for s in state_list}
+                            observations = {vid: api.get_observation(vid) for vid in states}
+                        else:
+                            state_list = api.get_vehicle_states()
+                            states = {s.vehicle_id: s for s in state_list}
+                            throttle_stationary = len(states) >= 5 and last_rpc_ms > 48.0
+                            observations = {}
+                            fresh_obs_ref: ScenarioObservation | None = None
+                            for v_idx, (vid, st) in enumerate(states.items()):
+                                is_still = abs(float(st.speed_mps)) < 0.08
+                                if (
+                                    throttle_stationary
+                                    and is_still
+                                    and vid in cached_obs
+                                    and ((ticks + v_idx) % 2 == 1)
+                                ):
+                                    observations[vid] = cached_obs[vid]
+                                else:
+                                    obs_v = api.get_observation(vid)
+                                    observations[vid] = obs_v
+                                    if fresh_obs_ref is None:
+                                        fresh_obs_ref = obs_v
+                            if fresh_obs_ref is not None and throttle_stationary:
+                                for vid, obs_v in list(observations.items()):
+                                    if obs_v is cached_obs.get(vid):
+                                        observations[vid] = obs_v.model_copy(
+                                            update={
+                                                "traffic_signals": fresh_obs_ref.traffic_signals,
+                                                "shared_task_objects": fresh_obs_ref.shared_task_objects,
+                                                "phase": fresh_obs_ref.phase,
+                                                "verified_signal_count": fresh_obs_ref.verified_signal_count,
+                                                "total_signal_count": fresh_obs_ref.total_signal_count,
+                                                "roadblock_active": fresh_obs_ref.roadblock_active,
+                                                "intersection_owner": fresh_obs_ref.intersection_owner,
+                                                "unlocked_destination_count": fresh_obs_ref.unlocked_destination_count,
+                                                "total_destination_count": fresh_obs_ref.total_destination_count,
+                                            }
+                                        )
+                            # Synthesize ScenarioTaskState directly from fresh observation to eliminate 1 RPC/tick
+                            first_obs = fresh_obs_ref or (next(iter(observations.values()), None))
+                            if first_obs is not None and (first_obs.phase or first_obs.shared_task_objects):
+                                task_state = ScenarioTaskState(
+                                    instance_seed=task_def.instance_seed,
+                                    intersection_owner=first_obs.intersection_owner,
+                                    phase=first_obs.phase,
+                                    roadblock_active=first_obs.roadblock_active,
+                                    shared_task_objects=first_obs.shared_task_objects,
+                                    total_destination_count=getattr(first_obs, "total_destination_count", 0),
+                                    total_signal_count=first_obs.total_signal_count,
+                                    unlocked_destination_count=getattr(first_obs, "unlocked_destination_count", 0),
+                                    verified_signal_count=first_obs.verified_signal_count,
+                                )
+                            else:
+                                task_state = api.get_task_state()
+                        cached_obs.update(observations)
+                        last_rpc_ms = (time.monotonic() - t_rpc0) * 1000.0
+                        rpc_ms_acc += last_rpc_ms
                     except ScenarioConnectionError as exc:
                         logger.info("MultiAgent simulation disconnected cleanly: %s", exc)
                         break
@@ -362,9 +422,10 @@ class MultiAgentRunner:
                     ticks += 1
                     if ticks % 100 == 0:
                         avg_step = step_ms_acc / max(1, win_ticks)
+                        avg_rpc = rpc_ms_acc / max(1, win_ticks)
                         avg_tick = tick_ms_acc / max(1, win_ticks)
                         logger.info(
-                            "[Tick %d t=%.1fs] phase=%s sig=%d/%d rb_act=%s owner=%s dest=%d/%d | avg_step=%.1fms avg_tick=%.1fms",
+                            "[Tick %d t=%.1fs] phase=%s sig=%d/%d rb_act=%s owner=%s dest=%d/%d | avg_rpc=%.1fms avg_step=%.1fms avg_tick=%.1fms",
                             ticks,
                             elapsed_s,
                             task_state.phase,
@@ -374,10 +435,12 @@ class MultiAgentRunner:
                             task_state.intersection_owner or "-",
                             task_state.unlocked_destination_count,
                             task_state.total_destination_count,
+                            avg_rpc,
                             avg_step,
                             avg_tick,
                         )
                         step_ms_acc = 0.0
+                        rpc_ms_acc = 0.0
                         tick_ms_acc = 0.0
                         win_ticks = 0
 

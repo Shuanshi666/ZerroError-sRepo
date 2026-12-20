@@ -637,7 +637,7 @@ def _chinese_number_to_float(token: str) -> float | None:
 
 
 _TIME_PHRASE_RE = re.compile(
-    r"(?P<phrase>(?:请在|请于|需要在|需在|要求在|限定在|限时|限定|在|于)?\s*"
+    r"(?P<phrase>(?:最迟在|最迟于|最迟|最晚在|最晚于|最晚|必须在|必须于|务必在|务必于|至多在|至多|请在|请于|需要在|需在|要求在|限定在|限制在|限于|限时在|限时|限定|限|在|于)?\s*"
     r"(?P<val>\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百半]+)\s*"
     r"(?P<unit>秒钟|秒|分钟|分|min|s|S)\s*"
     r"(?:时间限制内|时间内|的时间内|以内|之内|内)?)"
@@ -720,6 +720,8 @@ _LEAD_VERBS = (
 
 _TAIL_ACTIONS = (
     "停车",
+    "停稳",
+    "停下",
     "泊车",
     "停靠",
     "驻车",
@@ -735,7 +737,7 @@ _SPEED_LIMIT_PATTERNS = (
 _BUILDING_SUFFIX_RE = re.compile(r"(?:正?门口|大门|入口处?|出口处?|附近|旁边|旁|处)$")
 _HEADER_PREFIX_RE = re.compile(r"^(?:任务说明|任务提示|任务指令|导航指令|导航提示|提示|指令)\s*[:：]\s*")
 _IMPLICIT_CONSTRAINT_RE = re.compile(
-    r"(?=(?:并且|且|同时)?(?:行驶全程|全程|行驶中|行驶过程中?)?(?:时速|速度|车速)?(?:不得超过|不超过|小于等于|不大于|≤|<=|低于|限速))"
+    r"(?=(?:并且|且|同时)?(?:行驶全程|全程|途中|中途|行驶中|行驶过程中?)?(?:最高车速|最高时速|时速|速度|车速)?(?:须|必须)?(?:不得超过|不超过|小于等于|不大于|≤|<=|低于|限速))"
 )
 
 
@@ -1193,31 +1195,31 @@ def detect_signboard_crops(
     wh, ww = work.shape[:2]
     work_area = float(wh * ww)
 
-    # 1. Fast HSV yellow signboard detector (MetaCar VLA Task 1/3 yellow boards with dark borders)
+    # 1. Fast HSV yellow & blue signboard detectors (MetaCar VLA Task 1/3 boards)
     hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     yellow_mask = cv2.inRange(hsv, np.array([15, 65, 95]), np.array([39, 255, 255]))
-    k_y = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, k_y, iterations=2)
-    y_contours, _ = cv2.findContours(yellow_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in y_contours:
-        area = float(cv2.contourArea(cnt))
-        if area < 0.008 * work_area or area > 0.85 * work_area:
-            continue
-        bx, by, bw, bh = cv2.boundingRect(cnt)
-        ar = float(bw) / float(max(1, bh))
-        if not (0.65 <= ar <= 6.5):
-            continue
-        # Map back to original image coordinates with a 6% padding so edge characters never clip!
-        inv_s = 1.0 / scale
-        pad_x = max(8, int(round(bw * inv_s * 0.06)))
-        pad_y = max(6, int(round(bh * inv_s * 0.06)))
-        x1 = max(0, int(round(bx * inv_s)) - pad_x)
-        y1 = max(0, int(round(by * inv_s)) - pad_y)
-        x2 = min(w, int(round((bx + bw) * inv_s)) + pad_x)
-        y2 = min(h, int(round((by + bh) * inv_s)) + pad_y)
-        if (x2 - x1) >= 60 and (y2 - y1) >= 24:
-            # Give yellow signboard priority boost
-            candidates.append((area * inv_s * inv_s * 2.5, image_bgr[y1:y2, x1:x2].copy()))
+    blue_mask = cv2.inRange(hsv, np.array([95, 75, 65]), np.array([132, 255, 255]))
+    k_y = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    inv_s = 1.0 / scale
+    for mask, prio_mult in ((yellow_mask, 2.5), (blue_mask, 1.8)):
+        m_closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_y, iterations=2)
+        m_contours, _ = cv2.findContours(m_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in m_contours:
+            area = float(cv2.contourArea(cnt))
+            if area < 0.0025 * work_area or area > 0.85 * work_area:
+                continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            ar = float(bw) / float(max(1, bh))
+            if not (0.60 <= ar <= 6.8):
+                continue
+            pad_x = max(6, int(round(bw * inv_s * 0.06)))
+            pad_y = max(5, int(round(bh * inv_s * 0.06)))
+            x1 = max(0, int(round(bx * inv_s)) - pad_x)
+            y1 = max(0, int(round(by * inv_s)) - pad_y)
+            x2 = min(w, int(round((bx + bw) * inv_s)) + pad_x)
+            y2 = min(h, int(round((by + bh) * inv_s)) + pad_y)
+            if (x2 - x1) >= 36 and (y2 - y1) >= 18:
+                candidates.append((area * inv_s * inv_s * prio_mult, image_bgr[y1:y2, x1:x2].copy()))
 
     # 2. General Canny quadrilateral detector (handles white/neutral/rotated rule boards)
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
@@ -1227,10 +1229,9 @@ def detect_signboard_crops(
     closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    inv_s = 1.0 / scale
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
-        if area < 0.015 * work_area or area > 0.88 * work_area:
+        if area < 0.004 * work_area or area > 0.88 * work_area:
             continue
         peri = cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
@@ -1256,7 +1257,7 @@ def detect_signboard_crops(
             h_right = float(np.linalg.norm(ordered[2] - ordered[1]))
             dst_w = int(max(w_top, w_bot))
             dst_h = int(max(h_left, h_right))
-            if dst_w < 60 or dst_h < 24:
+            if dst_w < 36 or dst_h < 18:
                 continue
             ar = float(dst_w) / float(max(1, dst_h))
             if not (0.55 <= ar <= 8.0):
@@ -1287,6 +1288,136 @@ def normalize_sticker_code(raw: str, preserve_hyphen: bool = True) -> str:
         parts = [p for p in cleaned.split("-") if p]
         return "-".join(parts).upper()
     return re.sub(r"[-_ ]+", "", cleaned).upper()
+
+
+_SIGNBOARD_LINE_KEYWORDS: tuple[str, ...] = (
+    "禁止",
+    "允许",
+    "不得",
+    "规则",
+    "三轮",
+    "小轿车",
+    "标识",
+    "区域",
+    "停放",
+    "任务",
+    "违规",
+    "检测",
+    "到达",
+    "秒内",
+    "km/h",
+    "限速",
+)
+
+
+@dataclass(frozen=True)
+class StickerDetection:
+    """Localized alphanumeric vehicle sticker detection in original image pixel coordinates."""
+
+    code: str
+    bbox_xyxy: tuple[int, int, int, int]
+    score: float
+    raw_text: str
+
+
+def extract_sticker_detections(
+    image_bgr: np.ndarray,
+    ocr: SignboardOCR | None = None,
+    min_score: float = 0.35,
+    roi: tuple[float, float, float, float] | None = None,
+    preserve_hyphen: bool = True,
+    min_height: int = 0,
+    pad_px: int = 8,
+    max_side: int = 960,
+    ignore_signboard_lines: bool = True,
+) -> list[StickerDetection]:
+    """Detect vehicle sticker IDs and return exact bounding boxes in ORIGINAL image coordinates."""
+    if image_bgr is None or image_bgr.size == 0:
+        return []
+    orig_h, orig_w = image_bgr.shape[:2]
+    ix1, iy1, ix2, iy2 = 0, 0, orig_w, orig_h
+    if roi is not None:
+        rx1, ry1, rx2, ry2 = roi
+        if max(abs(rx1), abs(ry1), abs(rx2), abs(ry2)) <= 1.0:
+            ix1 = max(0, min(orig_w - 1, int(round(rx1 * orig_w))))
+            iy1 = max(0, min(orig_h - 1, int(round(ry1 * orig_h))))
+            ix2 = max(ix1 + 1, min(orig_w, int(round(rx2 * orig_w))))
+            iy2 = max(iy1 + 1, min(orig_h, int(round(ry2 * orig_h))))
+        else:
+            ix1 = max(0, min(orig_w - 1, int(round(rx1))))
+            iy1 = max(0, min(orig_h - 1, int(round(ry1))))
+            ix2 = max(ix1 + 1, min(orig_w, int(round(rx2))))
+            iy2 = max(iy1 + 1, min(orig_h, int(round(ry2))))
+
+    crop_w = max(1, ix2 - ix1)
+    crop_h = max(1, iy2 - iy1)
+    scale_x = 1.0
+    scale_y = 1.0
+    cur_w, cur_h = crop_w, crop_h
+    if max_side > 0:
+        cur_max = max(cur_h, cur_w)
+        if cur_max > max_side:
+            s = float(max_side) / float(cur_max)
+            cur_w = max(1, int(round(cur_w * s)))
+            cur_h = max(1, int(round(cur_h * s)))
+    if min_height > 0 and cur_h < min_height:
+        s = float(min_height) / float(max(1, cur_h))
+        new_w = max(1, int(round(cur_w * s)))
+        if new_w > 1280:
+            s = 1280.0 / float(max(1, cur_w))
+            cur_w = 1280
+            cur_h = max(1, int(round(cur_h * s)))
+        else:
+            cur_w = new_w
+            cur_h = min_height
+    scale_x = float(cur_w) / float(crop_w)
+    scale_y = float(cur_h) / float(crop_h)
+
+    reader = ocr if ocr is not None else SignboardOCR(min_score=min_score, enhance_contrast=False)
+    result = reader.recognize(
+        image_bgr,
+        input_format="bgr",
+        roi=roi,
+        enhance_contrast=False,
+        min_score=min_score,
+        min_height=min_height,
+        pad_px=pad_px,
+        line_separator=" ",
+        max_side=max_side,
+    )
+
+    found: list[StickerDetection] = []
+    seen_keys: set[tuple[str, int, int]] = set()
+    for det in result.detections:
+        raw = det.text.strip()
+        if not raw:
+            continue
+        if ignore_signboard_lines and any(kw in raw for kw in _SIGNBOARD_LINE_KEYWORDS):
+            continue
+        ox1 = int(max(0, min(orig_w - 1, math.floor((det.x_min - pad_px) / max(scale_x, 1e-6) + ix1))))
+        oy1 = int(max(0, min(orig_h - 1, math.floor((det.y_min - pad_px) / max(scale_y, 1e-6) + iy1))))
+        ox2 = int(max(ox1 + 1, min(orig_w, math.ceil((det.x_max - pad_px) / max(scale_x, 1e-6) + ix1))))
+        oy2 = int(max(oy1 + 1, min(orig_h, math.ceil((det.y_max - pad_px) / max(scale_y, 1e-6) + iy1))))
+        for match in _STICKER_ID_RE.finditer(raw):
+            code = normalize_sticker_code(match.group(1), preserve_hyphen=preserve_hyphen)
+            if not code:
+                continue
+            # Reject rule codes like R01/R02 when embedded in a Chinese rule sentence
+            if ignore_signboard_lines and re.fullmatch(r"R0?[1-9]", code) and re.search(r"[\u4e00-\u9fff]", raw):
+                continue
+            key = (code, ox1 // 12, oy1 // 12)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            found.append(
+                StickerDetection(
+                    code=code,
+                    bbox_xyxy=(ox1, oy1, ox2, oy2),
+                    score=float(det.score),
+                    raw_text=raw,
+                )
+            )
+    return found
 
 
 def extract_sticker_ids(
@@ -1529,6 +1660,98 @@ def _extract_rule_code(text: str, default_index: int = 1) -> str:
     return f"R{default_index:02d}"
 
 
+_RULE_OCR_TYPO_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("黄止", "禁止"),
+    ("梦止", "禁止"),
+    ("林止", "禁止"),
+    ("楚止", "禁止"),
+    ("慧止", "禁止"),
+    ("焚止", "禁止"),
+    ("禁正", "禁止"),
+    ("禁上", "禁止"),
+    ("三抢理", "三轮车"),
+    ("三抢车", "三轮车"),
+    ("三伦车", "三轮车"),
+    ("三抡车", "三轮车"),
+    ("三轮军", "三轮车"),
+    ("三轮理", "三轮车"),
+    ("三抢", "三轮车"),
+    ("小桥车", "小轿车"),
+    ("小较车", "小轿车"),
+    ("小轿军", "小轿车"),
+    ("小桥军", "小轿车"),
+    ("不充许", "不允许"),
+    ("不兄许", "不允许"),
+    ("不允许多", "不允许"),
+    ("仪允许", "仅允许"),
+    ("汉允许", "仅允许"),
+    ("仅充许", "仅允许"),
+    ("篮色", "蓝色"),
+    ("兰色", "蓝色"),
+    ("虹色", "红色"),
+    ("录色", "绿色"),
+    ("禄色", "绿色"),
+    ("簧色", "黄色"),
+)
+
+_RULE_CODE_OCR_FIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])[1IlPBKA](0[1-9]|[1-9]\d?)(?=\s*[:：.\-]?[\u4e00-\u9fff])"
+)
+
+_EXPLICIT_COLOR_MAP: tuple[tuple[str, str], ...] = (
+    ("蓝色", "blue"),
+    ("红色", "red"),
+    ("绿色", "green"),
+    ("黄色", "yellow"),
+    ("白色", "white"),
+    ("黑色", "black"),
+    ("橙色", "orange"),
+    ("紫色", "purple"),
+)
+
+_SINGLE_CHAR_COLOR_MAP: tuple[tuple[str, str], ...] = (
+    ("蓝", "blue"),
+    ("红", "red"),
+    ("绿", "green"),
+    ("黄", "yellow"),
+    ("白", "white"),
+    ("黑", "black"),
+)
+
+_SINGLE_COLOR_AFTER = frozenset("色标牌贴车小轿三货卡客摩电的")
+_SINGLE_COLOR_BEFORE = frozenset("贴为带有禁限许")
+
+
+def normalize_rule_ocr_text(raw_text: str) -> str:
+    """Repair common distant/low-res PP-OCRv4 confusions on VLA Task 3 rule signboards."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    for bad, good in _RULE_OCR_TYPO_REPLACEMENTS:
+        if bad in text:
+            text = text.replace(bad, good)
+    text = _RULE_CODE_OCR_FIX_RE.sub(r"R\1", text)
+    return text
+
+
+def _match_rule_color(cleaned: str) -> str | None:
+    for keyword, normalized in _EXPLICIT_COLOR_MAP:
+        if keyword in cleaned:
+            return normalized
+    for ch, normalized in _SINGLE_CHAR_COLOR_MAP:
+        start = 0
+        while True:
+            idx = cleaned.find(ch, start)
+            if idx < 0:
+                break
+            nxt = cleaned[idx + 1] if idx + 1 < len(cleaned) else ""
+            prv = cleaned[idx - 1] if idx > 0 else ""
+            if nxt != "止" and (nxt in _SINGLE_COLOR_AFTER or prv in _SINGLE_COLOR_BEFORE):
+                return normalized
+            start = idx + 1
+    return None
+
+
 def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> FunctionZoneRule:
     """Parse Chinese function-zone rule text into a structured FunctionZoneRule.
 
@@ -1540,7 +1763,7 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
         - "R02: 三轮车不得停入本区域。"
           -> FunctionZoneRule(mode="forbid", feature_type="vehicle_type", target_value="tricycle", rule_code="R02")
     """
-    cleaned = rule_text.strip()
+    cleaned = normalize_rule_ocr_text(rule_text)
     rule_code = _extract_rule_code(cleaned, default_index=default_index)
 
     if _FORBID_RE.search(cleaned):
@@ -1558,16 +1781,16 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
 
     # Check color restriction first; preserve any explicit vehicle-type qualifier (e.g., "蓝色小轿车")
     # so a blue tricycle does not false-positive a "forbid blue sedan" rule!
-    for keyword, normalized in _RULE_COLOR_MAP:
-        if keyword in cleaned:
-            return FunctionZoneRule(
-                mode=mode,
-                feature_type="color",
-                target_value=normalized,
-                raw_text=cleaned,
-                rule_code=rule_code,
-                secondary_vehicle_type=matched_vtype,
-            )
+    matched_color = _match_rule_color(cleaned)
+    if matched_color is not None:
+        return FunctionZoneRule(
+            mode=mode,
+            feature_type="color",
+            target_value=matched_color,
+            raw_text=cleaned,
+            rule_code=rule_code,
+            secondary_vehicle_type=matched_vtype,
+        )
 
     if matched_vtype is not None:
         return FunctionZoneRule(
@@ -1589,7 +1812,7 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
 
 def parse_function_zone_rules(board_text: str) -> list[FunctionZoneRule]:
     """Split a multi-rule function-zone signboard into all recognized FunctionZoneRule entries."""
-    raw = board_text.strip()
+    raw = normalize_rule_ocr_text(board_text)
     if not raw:
         return []
     # Split on newlines, semicolons, periods, or explicit rule code markers (with or without colon!)

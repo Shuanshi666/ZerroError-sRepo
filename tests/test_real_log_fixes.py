@@ -295,6 +295,48 @@ class TestRobustLongitudinalController(unittest.TestCase):
         self.assertGreaterEqual(v, 2.5, f"Vehicle stalled/crept at high steering: v={v:.2f} m/s")
         self.assertLessEqual(max_abs_a, 4.75, f"Launch spike exceeded limit: {max_abs_a:.2f} m/s^2")
 
+    def test_15hz_delayed_launch(self) -> None:
+        cfg = CoreConfig()
+        for steer in (0.0, 0.85):
+            with self.subTest(steer=steer):
+                lon = RobustLongitudinalController(cfg.vehicle, cfg.longitudinal)
+                lon._high_torque_1st_gear = True
+                v = 0.0
+                pipeline = deque([0.0, 0.0])
+                for _ in range(90):
+                    out = lon.compute(
+                        ego_speed=v, dt=1 / 15, speed_limit_mps=7.5, steering_cmd=steer,
+                        actual_gear=GearMode.DRIVE, actual_throttle=pipeline[0],
+                    )
+                    pipeline.append(out.throttle)
+                    accel = max(0.0, 320 * (pipeline.popleft() - 0.0025)) - 0.35 - 0.06 * v
+                    self.assertLessEqual(abs(accel), 5.0)
+                    v = max(0.0, v + accel / 15)
+                    if v >= 3.4:
+                        break
+                self.assertGreater(v, 2.5)
+
+    def test_low_speed_second_gear_reconfirmation_and_parking_reset(self) -> None:
+        cfg = CoreConfig()
+        lon = RobustLongitudinalController(cfg.vehicle, cfg.longitudinal)
+        lon._high_torque_1st_gear = lon._ever_in_high_gear = True
+        for _ in range(30):
+            if lon._prev_throttle >= 0.010:
+                break
+            lon.compute(ego_speed=1.8, dt=1 / 15, speed_limit_mps=6.0,
+                        actual_gear=GearMode.DRIVE, actual_throttle=lon._prev_throttle)
+        self.assertGreaterEqual(lon._prev_throttle, 0.010)
+        for frame in range(8):
+            out = lon.compute(ego_speed=1.8, dt=1 / 15, speed_limit_mps=6.0,
+                              actual_gear=GearMode.DRIVE, actual_throttle=lon._prev_throttle)
+            self.assertEqual(lon._latched_low_v_high_gear, frame >= 5)
+        self.assertTrue(lon._in_high_gear)
+        self.assertGreaterEqual(out.throttle, 0.045)
+        self.assertLessEqual(out.throttle, 0.22)
+        lon.compute(ego_speed=0.0, dt=1 / 15, actual_gear=GearMode.PARKING)
+        self.assertFalse(lon._in_high_gear)
+        self.assertFalse(lon._latched_low_v_high_gear)
+
     def test_full_2nd_gear_state_transfer_no_kickdown_spike(self) -> None:
         cfg = CoreConfig()
         src = RobustLongitudinalController(cfg.vehicle, cfg.longitudinal)
