@@ -465,5 +465,578 @@ class TestWarehouseLogisticsDigitalTwin(unittest.TestCase):
         self._run_level("v3")
 
 
+class _MockJunctionArm:
+    """Duck-typed SDK 0.1.4 ScenarioJunctionArm compatible with installed SDK 0.1.3 & 0.1.4."""
+
+    def __init__(
+        self,
+        arm: str,
+        opposite_arm: str,
+        inbound_road_id: str,
+        inbound_lane_id: str,
+        exit_road_id: str,
+        exit_lane_id: str,
+        stop_line: tuple[Vector3, Vector3],
+    ) -> None:
+        self.arm = arm
+        self.opposite_arm = opposite_arm
+        self.inbound_road_id = inbound_road_id
+        self.inbound_lane_id = inbound_lane_id
+        self.exit_road_id = exit_road_id
+        self.exit_lane_id = exit_lane_id
+        self.stop_line = stop_line
+
+
+class _StaticDataWithArms:
+    """Proxy wrapping MultiVehicleSceneStaticData to inject SDK 0.1.4 `junction_arms` cleanly on 0.1.3."""
+
+    def __init__(self, base: MultiVehicleSceneStaticData, junction_arms: list[_MockJunctionArm]) -> None:
+        self._base = base
+        self.junction_arms = junction_arms
+
+    def __getattr__(self, name: str):
+        return getattr(self._base, name)
+
+
+class TestWarehouseV2V3Fixes(unittest.TestCase):
+    """Targeted unit, integration, and performance tests for all V2/V3 real-log fixes."""
+
+    def test_state_based_random_hash_signal_order_3m_key_and_passive_cache(self) -> None:
+        """Bug 1: random-hash signal IDs (C < B alphabetically), <= 3.0 m key_visible, and locked-signal caching."""
+        roads = [
+            _make_road("R_south_E", 0.0, 0.0, 110.0, 0.0),
+            _make_road("R_east_N", 110.0, 0.0, 110.0, 30.0),
+            _make_road("R_north_W", 110.0, 30.0, 0.0, 30.0),
+            _make_road("R_west_S", 0.0, 30.0, 0.0, 0.0),
+        ]
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id="Truck_1", display_name="T1", role="Cargo", length_m=4.66, width_m=1.81, height_m=1.68, maximum_speed_mps=27.8),
+            ScenarioVehicleInfo(vehicle_id="Patrol_1", display_name="P1", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0),
+        ]
+        sd = MultiVehicleSceneStaticData(
+            coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=[], traffic_signal_approaches=[]
+        )
+        # Real V2/V3 random hash IDs where Signal C ("el_mwrm0avucgmn0") < Signal B ("el_mwrm3e8fcewaq") alphabetically!
+        sig_a, sig_b, sig_c = "el_mwrlxwmabhnrr", "el_mwrm3e8fcewaq", "el_mwrm0avucgmn0"
+        sig_pos = {sig_a: (25.0, 0.0), sig_b: (85.0, 0.0), sig_c: (55.0, 30.0)}
+        sig_keys = {sig_a: "K_ALPHA", sig_b: "K_BETA", sig_c: "K_GAMMA"}
+        verified: list[str] = []
+
+        def _make_shared() -> list[ScenarioSharedTaskObject]:
+            st_a = "verified" if sig_a in verified else "ready"
+            st_b = "verified" if sig_b in verified else ("ready" if sig_a in verified else "locked")
+            st_c = "verified" if sig_c in verified else ("ready" if sig_b in verified else "locked")
+            return [
+                ScenarioSharedTaskObject(object_id=sig_a, object_type="signal", state=st_a, position=None),
+                ScenarioSharedTaskObject(object_id=sig_c, object_type="signal", state=st_c, position=None),
+                ScenarioSharedTaskObject(object_id=sig_b, object_type="signal", state=st_b, position=None),
+            ]
+
+        td = ScenarioTaskDefinition(
+            scenario_id="v2", scenario_name="v2", api_version="0.1.4", problem_type="multi_vehicle_coordination",
+            instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+            vehicles=vehicles, shared_task_objects=_make_shared(),
+        )
+        coord = WarehouseLogisticsCoordinator(cruise_speed_kmh=36.0)
+        coord.on_start(None, sd, td)  # type: ignore[arg-type]
+
+        veh = {"Truck_1": [5.0, 0.0, 0.0, 0.0], "Patrol_1": [10.0, 0.0, 0.0, 0.0]}
+
+        class _HashAPI:
+            def interact(self, vid: str, oid: str, action: str, payload=None) -> ScenarioInteractionResult:
+                if action != "submit_key":
+                    return ScenarioInteractionResult(message="no", vehicle_id=vid, object_id=oid, granted=False)
+                # Enforce strict A -> B -> C order AND strict <= 3.0 m planar distance!
+                expected = [s for s in (sig_a, sig_b, sig_c) if s not in verified][0]
+                d = math.hypot(veh[vid][0] - sig_pos[oid][0], veh[vid][1] - sig_pos[oid][1])
+                key = payload["key"] if isinstance(payload, dict) else str(payload)
+                if oid == expected and key == sig_keys[oid] and d <= 3.0:
+                    verified.append(oid)
+                    return ScenarioInteractionResult(message="ok", vehicle_id=vid, object_id=oid, object_state="verified", granted=True)
+                return ScenarioInteractionResult(message=f"denied oid={oid} d={d:.2f}", vehicle_id=vid, object_id=oid, granted=False)
+
+        api = _HashAPI()
+        dt = 0.05
+        # Put Truck_1 on the opposite side (85, 18) so Signal B (85, 0) is passively spotted within 18 m while LOCKED
+        # without blocking Patrol_1's drive along y=0 -> (110, 0) -> (110, 30) -> (55, 30)!
+        veh["Truck_1"] = [85.0, 18.0, 0.0, 0.0]
+
+        for tick in range(1600):
+            shared = _make_shared()
+            ts = ScenarioTaskState(
+                phase="Signals", instance_seed=0, shared_task_objects=shared,
+                verified_signal_count=len(verified), total_signal_count=3,
+            )
+            states = {
+                vid: ScenarioVehicleState(
+                    vehicle_id=vid, state="Moving",
+                    pose=PoseGnss(posX=x, posY=y, posZ=0.0, velX=v, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=-math.degrees(yaw)),
+                    speed_mps=v, control=VehicleControl(gear=GearMode.DRIVE),
+                )
+                for vid, (x, y, yaw, v) in veh.items()
+            }
+            obs = {}
+            for vid, (x, y, _, _) in veh.items():
+                vis = []
+                for sid, (sx, sy) in sig_pos.items():
+                    d = math.hypot(sx - x, sy - y)
+                    if d <= 30.0:
+                        is_ready = (
+                            (sid == sig_a and sig_a not in verified)
+                            or (sid == sig_b and sig_a in verified and sig_b not in verified)
+                            or (sid == sig_c and sig_b in verified and sig_c not in verified)
+                        )
+                        st_s = "verified" if sid in verified else ("key_visible" if (is_ready and d <= 3.0) else ("ready" if is_ready else "locked"))
+                        vis.append(
+                            ScenarioObservedTaskObject(
+                                object_id=sid, object_type="signal", state=st_s, distance_m=d,
+                                position=Vector3(sx, sy, 0.0),
+                                hint=sig_keys[sid] if st_s == "key_visible" else ("靠近至3m内查看" if is_ready else ""),
+                            )
+                        )
+                obs[vid] = ScenarioObservation(
+                    vehicle_id=vid, position=Vector3(x, y, 0.0), visible_objects=vis, obstacles=[],
+                    shared_task_objects=shared, verified_signal_count=len(verified), total_signal_count=3,
+                )
+
+            controls, _ = coord.step(api, ts, states, obs, dt, tick * dt)  # type: ignore[arg-type]
+            # Verify passive caching of LOCKED Signal B right on tick 0!
+            if tick == 0:
+                self.assertIn(sig_b, coord._seen_obj_xy, "Locked Signal B inside 30 m must be passively cached!")
+
+            for vid, vc in controls.items():
+                x, y, yaw, v = veh[vid]
+                if vc.gear == GearMode.PARKING:
+                    a = -math.copysign(min(abs(v) / dt, 4.0), v)
+                elif vc.brake > 0.01:
+                    a = -math.copysign(min(abs(v) / dt, 4.2 * vc.brake), v) if abs(v) > 0.01 else 0.0
+                elif vc.gear == GearMode.REVERSE:
+                    a = -3.0 * vc.throttle - 0.12 * v
+                else:
+                    a = 3.5 * vc.throttle - 0.08 * v
+                v = v + a * dt
+                if vc.gear == GearMode.DRIVE and v < 0.0:
+                    v = 0.0
+                if vc.gear == GearMode.REVERSE and v > 0.0:
+                    v = 0.0
+                delta = -vc.steering * math.radians(34.0)
+                yaw += (v / 2.9) * math.tan(delta) * dt
+                x += v * math.cos(yaw) * dt
+                y += v * math.sin(yaw) * dt
+                veh[vid] = [x, y, yaw, v]
+            if len(verified) == 3:
+                break
+
+        self.assertEqual(verified, [sig_a, sig_b, sig_c], f"Must verify A->B->C strictly in state order! Got {verified}")
+
+    def test_junction_arms_v014_roundabout_mutex_and_release_retry(self) -> None:
+        """Bug 5: SDK 0.1.4 `junction_arms` stop-line standoff, opposite exit, mutex & release retry."""
+        rx, ry = 50.0, 50.0
+        # Build explicit W/E/N/S inbound + exit roads + ring road around (50, 50)
+        roads = [
+            _make_road("R_in_W", 0.0, 48.0, 35.0, 48.0),
+            _make_road("R_out_E", 65.0, 48.0, 100.0, 48.0),
+            _make_road("R_in_E", 100.0, 52.0, 65.0, 52.0),
+            _make_road("R_out_W", 35.0, 52.0, 0.0, 52.0),
+            _make_road("R_ring_S", 35.0, 48.0, 65.0, 48.0),
+            _make_road("R_ring_N", 65.0, 52.0, 35.0, 52.0),
+        ]
+        # Connect successors explicitly: R_in_W -> R_ring_S -> R_out_E, R_in_E -> R_ring_N -> R_out_W
+        roads[0].successor_ids = ["R_ring_S"]
+        roads[4].successor_ids = ["R_out_E"]
+        roads[2].successor_ids = ["R_ring_N"]
+        roads[5].successor_ids = ["R_out_W"]
+
+        arms = [
+            _MockJunctionArm(
+                arm="W", opposite_arm="E",
+                inbound_road_id="R_in_W", inbound_lane_id="R_in_W_L0",
+                exit_road_id="R_out_E", exit_lane_id="R_out_E_L0",
+                stop_line=(Vector3(35.0, 46.0, 0.0), Vector3(35.0, 50.0, 0.0)),
+            ),
+            _MockJunctionArm(
+                arm="E", opposite_arm="W",
+                inbound_road_id="R_in_E", inbound_lane_id="R_in_E_L0",
+                exit_road_id="R_out_W", exit_lane_id="R_out_W_L0",
+                stop_line=(Vector3(65.0, 50.0, 0.0), Vector3(65.0, 54.0, 0.0)),
+            ),
+        ]
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id="Truck_1", display_name="T1", role="Cargo", length_m=5.0, width_m=2.0, height_m=2.0, maximum_speed_mps=20.0),
+            ScenarioVehicleInfo(vehicle_id="Patrol_1", display_name="P1", role="Patrol", length_m=4.6, width_m=1.9, height_m=1.6, maximum_speed_mps=20.0),
+        ]
+        base_sd = MultiVehicleSceneStaticData(
+            coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=[], traffic_signal_approaches=[]
+        )
+        sd_with_arms = _StaticDataWithArms(base_sd, arms)
+        rb_shared = ScenarioSharedTaskObject(
+            object_id="RB_0", object_type="intersection", state="idle", position=Vector3(rx, ry, 0.0)
+        )
+        td = ScenarioTaskDefinition(
+            scenario_id="v2", scenario_name="v2", api_version="0.1.4", problem_type="multi_vehicle_coordination",
+            instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+            vehicles=vehicles, shared_task_objects=[rb_shared],
+        )
+
+        coord = WarehouseLogisticsCoordinator(cruise_speed_kmh=36.0)
+        coord.on_start(None, sd_with_arms, td)  # type: ignore[arg-type]
+
+        # Verify all inbound arm roads AND ring roads are blocked for signal cars!
+        self.assertEqual(len(coord._parsed_arms), 2)
+        self.assertIn("R_in_W", coord._roundabout_road_ids)
+        self.assertIn("R_in_E", coord._roundabout_road_ids)
+        self.assertIn("R_ring_S", coord._roundabout_road_ids)
+        self.assertIn("R_ring_N", coord._roundabout_road_ids)
+
+        # Simulate Truck_1 staging before stop line (x=35), requesting entry, crossing to R_out_E (x>68), and releasing!
+        coord._verified_signals = {"S1", "S2", "S3"}
+        coord._roadblock_scanned = True
+        owner = ""
+        entered = False
+        released = False
+        release_rejects = [2]  # Reject first 2 releases to test auto-nudge retry!
+        zero_out = ""
+        veh = {"Truck_1": [12.0, 48.0, 0.0, 0.0], "Patrol_1": [5.0, 52.0, 0.0, 0.0]}
+
+        class _ArmsAPI:
+            def interact(self, vid: str, oid: str, action: str, payload=None) -> ScenarioInteractionResult:
+                nonlocal owner, released
+                x, y, _, v = veh[vid]
+                if action == "request_entry":
+                    # Must be stopped strictly behind stop line x=35 (nose x + 2.5 <= 35.0)!
+                    if vid == "Truck_1" and not owner and (x + 2.5) <= 35.0 and abs(v) <= 0.25:
+                        owner = vid
+                        return ScenarioInteractionResult(message="granted", vehicle_id=vid, object_id=oid, granted=True)
+                    return ScenarioInteractionResult(message="denied", vehicle_id=vid, object_id=oid, granted=False)
+                if action == "release":
+                    if release_rejects[0] > 0:
+                        release_rejects[0] -= 1
+                        return ScenarioInteractionResult(message="drive further out", vehicle_id=vid, object_id=oid, granted=False)
+                    if owner == vid and entered and x > 69.0:
+                        owner = ""
+                        released = True
+                        return ScenarioInteractionResult(message="released", vehicle_id=vid, object_id=oid, granted=True)
+                    return ScenarioInteractionResult(message="not exited", vehicle_id=vid, object_id=oid, granted=False)
+                return ScenarioInteractionResult(message="no", vehicle_id=vid, object_id=oid, granted=False)
+
+        api = _ArmsAPI()
+        dt = 0.05
+        for tick in range(900):
+            ts = ScenarioTaskState(
+                phase="Delivery", instance_seed=0, shared_task_objects=[rb_shared],
+                verified_signal_count=3, total_signal_count=3, roadblock_active=True, intersection_owner=owner,
+            )
+            states = {
+                vid: ScenarioVehicleState(
+                    vehicle_id=vid, state="Moving",
+                    pose=PoseGnss(posX=x, posY=y, posZ=0.0, velX=v, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=-math.degrees(yaw)),
+                    speed_mps=v, control=VehicleControl(gear=GearMode.DRIVE),
+                )
+                for vid, (x, y, yaw, v) in veh.items()
+            }
+            obs = {
+                vid: ScenarioObservation(vehicle_id=vid, position=Vector3(x, y, 0.0), shared_task_objects=[rb_shared], verified_signal_count=3, total_signal_count=3, roadblock_active=True, intersection_owner=owner)
+                for vid, (x, y, _, _) in veh.items()
+            }
+            controls, _ = coord.step(api, ts, states, obs, dt, tick * dt)  # type: ignore[arg-type]
+            for vid, vc in controls.items():
+                x, y, yaw, v = veh[vid]
+                a = -math.copysign(min(abs(v) / dt, 4.0), v) if vc.gear == GearMode.PARKING else (
+                    -math.copysign(min(abs(v) / dt, 4.2 * vc.brake), v) if vc.brake > 0.01 and abs(v) > 0.01 else 3.5 * vc.throttle - 0.08 * v
+                )
+                v = max(0.0, v + a * dt)
+                delta = -vc.steering * math.radians(34.0)
+                yaw += (v / 3.0) * math.tan(delta) * dt
+                x += v * math.cos(yaw) * dt
+                y += v * math.sin(yaw) * dt
+                veh[vid] = [x, y, yaw, v]
+                # Check nose crossing stop line x=35 without permission!
+                if vid == "Truck_1" and (x + 2.5) > 35.0 and x < 65.0:
+                    if owner != vid:
+                        zero_out = f"Unauthorized nose cross at x={x:.2f}"
+                    else:
+                        entered = True
+            self.assertEqual(zero_out, "", zero_out)
+            if released:
+                break
+
+        self.assertTrue(released, f"Truck_1 failed to complete junction_arms crossing + auto-nudge release! pos={veh['Truck_1']}")
+
+    def test_full_closed_road_fence_plus_cones_geofence_and_safe_scan(self) -> None:
+        """Bug 4: Union OBB of ob_close_fence + ob_close_c1..c4 blocks y=-280..-305 AND scanner stays outside."""
+        # Exact coordinates from real diag2.txt / diag3.txt!
+        roads = [
+            _make_road("R_closed_S", -83.3, -250.0, -83.3, -340.0),  # passes right through y=-275..-308.3
+            _make_road("R_detour_W1", -83.3, -250.0, -140.0, -250.0),
+            _make_road("R_detour_S", -140.0, -250.0, -140.0, -330.0),
+            _make_road("R_detour_E", -140.0, -330.0, -83.3, -330.0),
+            _make_road("R_east_open", -83.3, -330.0, -83.3, -312.0),  # east approach outside c3/c4 (-308.3)
+        ]
+        static_objs = [
+            StaticObjectInfo(id="ob_close_fence", category="fence", display_name="施工围挡：封闭，中心线两侧各7米", position=Vector3(-83.3, -291.7, 0.0), orientation_degrees=Vector3(0.0, 0.0, 90.0), length_m=2.7, width_m=8.0, height_m=1.8),
+            StaticObjectInfo(id="ob_close_c1", category="cone", display_name="封闭区西端锥桶", position=Vector3(-82.0, -275.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8),
+            StaticObjectInfo(id="ob_close_c2", category="cone", display_name="封闭区西端锥桶", position=Vector3(-84.7, -275.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8),
+            StaticObjectInfo(id="ob_close_c3", category="cone", display_name="封闭区东端锥桶", position=Vector3(-82.0, -308.3, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8),
+            StaticObjectInfo(id="ob_close_c4", category="cone", display_name="封闭区东端锥桶", position=Vector3(-84.7, -308.3, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8),
+        ]
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id="P1", display_name="P1", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0),
+        ]
+        sd = MultiVehicleSceneStaticData(
+            coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=static_objs, traffic_signal_approaches=[]
+        )
+        td = ScenarioTaskDefinition(
+            scenario_id="v2", scenario_name="v2", api_version="0.1.3", problem_type="multi_vehicle_coordination",
+            instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+            vehicles=vehicles, shared_task_objects=[],
+        )
+        coord = WarehouseLogisticsCoordinator()
+        coord.on_start(None, sd, td)  # type: ignore[arg-type]
+
+        # 1. Union closed-road OBB must cover the ENTIRE span y=-275..-308.3 (including y=-280 and y=-305!) and +-7m width!
+        self.assertEqual(len(coord._closed_road_zones), 1)
+        z = coord._closed_road_zones[0]
+        from core import world_to_ego
+        for test_pt in [(-83.3, -280.0), (-83.3, -305.0), (-89.8, -291.7), (-76.8, -291.7)]:
+            ex, ey = world_to_ego(test_pt[0], test_pt[1], z.cx, z.cy, z.yaw)
+            self.assertLessEqual(abs(ex), 0.5 * z.length, f"Point {test_pt} escaped closed-zone length!")
+            self.assertLessEqual(abs(ey), 0.5 * z.width, f"Point {test_pt} escaped closed-zone width!")
+
+        # 2. Road crossing closed zone is blocked from tick 0; route MUST detour via R_detour_S!
+        self.assertIn("R_closed_S", coord._blocked_roads)
+        assert coord.road_graph is not None
+        path, rids = coord.road_graph.plan_route(
+            start_xy=(-83.3, -252.0), goal_xy=(-83.3, -328.0),
+            blocked_roads=coord._blocked_roads, forbidden_zones=coord._closed_road_zones,
+        )
+        self.assertNotIn("R_closed_S", rids, "Router illegally used closed road!")
+        for pt in path.points:
+            ex, ey = world_to_ego(float(pt[0]), float(pt[1]), z.cx, z.cy, z.yaw)
+            self.assertFalse(abs(ex) <= 0.5 * z.length - 0.1 and abs(ey) <= 0.5 * z.width - 0.1, f"Path entered closed zone at {pt}!")
+
+        # 3. Safe Roadblock F scan point outside east exit (-83.3, -314.0) stays outside closed zone and <= 8.5 m!
+        scan_pt, _, _, scan_forb = coord._compute_safe_roadblock_scan_goal((-83.3, -314.0), [])
+        self.assertIsNotNone(scan_pt)
+        assert scan_pt is not None
+        self.assertLessEqual(math.hypot(scan_pt[0] - (-83.3), scan_pt[1] - (-314.0)), 8.5)
+        self.assertGreaterEqual(len(scan_forb), 1, "Full closed-road geofence must remain active during scan!")
+        ex, ey = world_to_ego(scan_pt[0], scan_pt[1], z.cx, z.cy, z.yaw)
+        self.assertFalse(abs(ex) <= 0.5 * z.length and abs(ey) <= 0.5 * z.width, f"Scan goal {scan_pt} inside closed zone!")
+
+    def test_partitioned_multi_vehicle_search_v2_and_v3_zero_idle_cars(self) -> None:
+        """Bug 3: Both v2 (2T+2S) and v3 (2T+3S) assign ALL cars spatially separated uncovered targets (zero idle!)."""
+        roads = []
+        idx = 0
+        for gx in range(-240, 80, 40):
+            for gy in range(-320, 120, 40):
+                roads.append(_make_road(f"Rh_{idx}", float(gx), float(gy), float(gx + 40), float(gy)))
+                roads.append(_make_road(f"Rv_{idx}", float(gx), float(gy), float(gx), float(gy + 40)))
+                idx += 1
+
+        for n_patrol in (2, 3):
+            vehicles = [
+                ScenarioVehicleInfo(vehicle_id=f"T{i}", display_name=f"T{i}", role="Cargo", length_m=4.66, width_m=1.81, height_m=1.68, maximum_speed_mps=27.8)
+                for i in range(2)
+            ] + [
+                ScenarioVehicleInfo(vehicle_id=f"S{i}", display_name=f"S{i}", role="Patrol", length_m=4.85, width_m=1.93, height_m=1.76, maximum_speed_mps=50.0)
+                for i in range(n_patrol)
+            ]
+            shared = [
+                ScenarioSharedTaskObject(object_id="sig_a", object_type="signal", state="ready", position=None),
+                ScenarioSharedTaskObject(object_id="sig_b", object_type="signal", state="locked", position=None),
+                ScenarioSharedTaskObject(object_id="sig_c", object_type="signal", state="locked", position=None),
+                ScenarioSharedTaskObject(object_id="rb_0", object_type="intersection", state="locked", position=Vector3(-80.0, -120.0, 0.0)),
+                ScenarioSharedTaskObject(object_id="pt_o", object_type="checkpoint", state="available", position=Vector3(-80.0, -320.0, 0.0)),
+            ]
+            sd = MultiVehicleSceneStaticData(
+                coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=[], traffic_signal_approaches=[]
+            )
+            td = ScenarioTaskDefinition(
+                scenario_id=f"v{n_patrol}", scenario_name=f"v{n_patrol}", api_version="0.1.3",
+                problem_type="multi_vehicle_coordination", instance_seed=0, coordinate_system="world",
+                control_mode="continuous", observation_model="radius30", vehicles=vehicles, shared_task_objects=shared,
+            )
+            coord = WarehouseLogisticsCoordinator()
+            coord.on_start(None, sd, td)  # type: ignore[arg-type]
+
+            states = {
+                v.vehicle_id: ScenarioVehicleState(
+                    vehicle_id=v.vehicle_id, state="Moving",
+                    pose=PoseGnss(posX=-200.0 + k * 60.0, posY=80.0, posZ=0.0, velX=0.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=90.0),
+                    speed_mps=0.0, control=VehicleControl(gear=GearMode.DRIVE),
+                )
+                for k, v in enumerate(vehicles)
+            }
+            obs = {
+                vid: ScenarioObservation(vehicle_id=vid, position=Vector3(st.pose.pos_x, st.pose.pos_y, 0.0), shared_task_objects=shared, verified_signal_count=0, total_signal_count=3)
+                for vid, st in states.items()
+            }
+            ts = ScenarioTaskState(phase="Signals", instance_seed=0, shared_task_objects=shared, verified_signal_count=0, total_signal_count=3)
+
+            coord.step(None, ts, states, obs, 0.05, 0.0)  # type: ignore[arg-type]
+            # Every single vehicle MUST receive a live driving target (NO idle parked cars!)
+            assigned_goals = []
+            assert coord.fleet is not None
+            for vid in states:
+                gxy = coord.fleet.vehicles[vid]._last_goal_xy
+                self.assertIsNotNone(gxy, f"[2T+{n_patrol}S] Vehicle {vid} was left idle while signals are hidden!")
+                assigned_goals.append((vid, gxy))
+
+            # Every pair of vehicles must target spatially distinct points (>= 40 m apart, zero pileup!)
+            for i in range(len(assigned_goals)):
+                for j in range(i + 1, len(assigned_goals)):
+                    v1, g1 = assigned_goals[i]
+                    v2, g2 = assigned_goals[j]
+                    assert g1 is not None and g2 is not None
+                    sep = math.hypot(g1[0] - g2[0], g1[1] - g2[1])
+                    self.assertGreaterEqual(sep, 40.0, f"[2T+{n_patrol}S] Pileup! {v1} and {v2} got targets only {sep:.1f}m apart: {g1} vs {g2}")
+
+            # Verify fleet-wide coverage tracking marks waypoints within 25 m as covered
+            self.assertGreater(len(coord._covered_search_idx), 0, "Global coverage tracker must mark visited cells!")
+
+    def test_benchmark_522_roads_5_vehicles_under_15ms_per_tick(self) -> None:
+        """Bug 2: Spatial index must keep 522-road x 5-vehicle FleetMotionController.compute_controls < 15 ms/tick."""
+        import time
+        from multiagent import DynamicRoadGraph, FleetMotionController, VehicleGoal
+
+        roads = []
+        approaches = []
+        signals = []
+        rid_idx = 0
+        for gx in range(-260, 100, 30):
+            for gy in range(-360, 120, 30):
+                for dx, dy in ((30.0, 0.0), (0.0, 30.0), (-30.0, 0.0)):
+                    if rid_idx >= 522:
+                        break
+                    rd = _make_road(
+                        f"R{rid_idx}", float(gx), float(gy), float(gx + dx), float(gy + dy),
+                        stop_line=[Vector2(gx + dx - 1.5, gy + dy), Vector2(gx + dx + 1.5, gy + dy)],
+                    )
+                    roads.append(rd)
+                    if len(approaches) < 64:
+                        approaches.append(ScenarioTrafficSignalApproach(road_id=rd.id, approach_id=f"A{rid_idx}", signal_group="EW"))
+                        signals.append(ScenarioTrafficSignalState(road_id=rd.id, signal_group="EW", color="red" if rid_idx % 2 == 0 else "green", cycle_elapsed_seconds=5.0, seconds_until_change=8.0))
+                    rid_idx += 1
+
+        vehicles = [
+            ScenarioVehicleInfo(vehicle_id=f"V{i}", display_name=f"V{i}", role="Cargo" if i < 2 else "Patrol", length_m=4.8, width_m=1.9, height_m=1.7, maximum_speed_mps=28.0)
+            for i in range(5)
+        ]
+        static_objs = [
+            StaticObjectInfo(id=f"ob_{i}", category="cone", display_name="gate", position=Vector3(-200.0 + i * 10.0, -100.0 + (i % 5) * 30.0, 0.0), orientation_degrees=Vector3(0.0, 0.0, 0.0), length_m=2.3, width_m=2.0, height_m=0.8)
+            for i in range(30)
+        ]
+        sd = MultiVehicleSceneStaticData(
+            coordinate_system="world", roads=roads, vehicles=vehicles, static_objects=static_objs, traffic_signal_approaches=approaches
+        )
+        rg = DynamicRoadGraph(roads)
+        fleet = FleetMotionController(sd, rg, default_speed_mps=11.0)
+
+        states = {
+            f"V{i}": ScenarioVehicleState(
+                vehicle_id=f"V{i}", state="Moving",
+                pose=PoseGnss(posX=-200.0 + i * 60.0, posY=-200.0 + i * 50.0, posZ=0.0, velX=5.0, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=5.0, control=VehicleControl(throttle=0.15, gear=GearMode.DRIVE),
+            )
+            for i in range(5)
+        }
+        obs = {
+            vid: ScenarioObservation(vehicle_id=vid, position=Vector3(st.pose.pos_x, st.pose.pos_y, 0.0), traffic_signals=signals)
+            for vid, st in states.items()
+        }
+        goals = {
+            f"V{i}": VehicleGoal(goal_xy=(-50.0 + i * 30.0, 60.0 - i * 40.0), speed_limit_mps=11.0, obey_traffic_lights=True)
+            for i in range(5)
+        }
+        # Warmup replan tick
+        fleet.compute_controls(states, obs, goals, 0.05)
+
+        n_ticks = 50
+        t0 = time.perf_counter()
+        for _ in range(n_ticks):
+            fleet.compute_controls(states, obs, goals, 0.05)
+        avg_ms = (time.perf_counter() - t0) * 1000.0 / n_ticks
+        self.assertLess(avg_ms, 15.0, f"522-road x 5-vehicle compute_controls too slow: {avg_ms:.2f} ms/tick >= 15.0 ms!")
+
+    def test_reverse_settle_braking_and_runner_mission_ended_clean_exit(self) -> None:
+        """Bug 6: Reverse settle must actively brake in REVERSE (never 0-brake coast or DRIVE slam), and runner exits on Mission ended."""
+        from metacar_multiagent import ScenarioAPIError
+        from multiagent import BaseMultiAgentCoordinator, DynamicRoadGraph, FleetMotionController, MultiAgentRunner, VehicleGoal
+
+        road = _make_road("R0", 0.0, 0.0, 80.0, 0.0)
+        vinfo = ScenarioVehicleInfo(vehicle_id="V0", display_name="V0", role="Patrol", length_m=4.8, width_m=1.9, height_m=1.7, maximum_speed_mps=25.0)
+        sd = MultiVehicleSceneStaticData(coordinate_system="world", roads=[road], vehicles=[vinfo], static_objects=[], traffic_signal_approaches=[])
+        rg = DynamicRoadGraph([road])
+        fleet = FleetMotionController(sd, rg)
+
+        st_rev = {
+            "V0": ScenarioVehicleState(
+                vehicle_id="V0", state="Moving",
+                pose=PoseGnss(posX=10.0, posY=0.0, posZ=0.0, velX=-0.8, velY=0.0, velZ=0.0, oriX=0.0, oriY=0.0, oriZ=0.0),
+                speed_mps=-0.8, control=VehicleControl(gear=GearMode.REVERSE),
+            )
+        }
+        obs = {"V0": ScenarioObservation(vehicle_id="V0", position=Vector3(10.0, 0.0, 0.0))}
+
+        # Case A: active goal while rolling backward after reverse recovery ends
+        ctrl_a = fleet.compute_controls(st_rev, obs, {"V0": VehicleGoal(goal_xy=(60.0, 0.0))}, 0.05)["V0"]
+        self.assertEqual(ctrl_a.gear, GearMode.REVERSE, "Must remain in REVERSE while braking from -0.8 m/s!")
+        self.assertGreater(ctrl_a.brake, 0.02, "Must actively brake backward roll instead of 0.000 coasting!")
+
+        # Case B: force_hold while rolling backward
+        ctrl_b = fleet.compute_controls(st_rev, obs, {"V0": VehicleGoal(force_hold=True)}, 0.05)["V0"]
+        self.assertEqual(ctrl_b.gear, GearMode.REVERSE, "force_hold must NEVER slam DRIVE while speed=-0.8 m/s!")
+        self.assertGreater(ctrl_b.brake, 0.02)
+
+        # Case C: MultiAgentRunner exits immediately on judge "Mission has ended" error
+        calls = {"set_controls": 0}
+
+        class _EndedAPI:
+            announced_task = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get_scene_static_data(self):
+                return sd
+
+            def get_task(self):
+                return ScenarioTaskDefinition(
+                    scenario_id="v2", scenario_name="v2", api_version="0.1.3", problem_type="test",
+                    instance_seed=0, coordinate_system="world", control_mode="continuous", observation_model="radius30",
+                    vehicles=[vinfo], shared_task_objects=[],
+                )
+
+            def get_task_state(self):
+                return ScenarioTaskState(phase="Ended", instance_seed=0)
+
+            def get_vehicle_states(self):
+                return list(st_rev.values())
+
+            def get_observation(self, vid: str):
+                return obs[vid]
+
+            def set_vehicle_controls(self, controls):
+                calls["set_controls"] += 1
+                raise ScenarioAPIError("Mission has ended; vehicle controls are locked by the judge.")
+
+            def stop_vehicles(self, vids):
+                return []
+
+        class _DummyCoord(BaseMultiAgentCoordinator):
+            def on_start(self, api, static_data, task_def):
+                pass
+
+            def step(self, api, task_state, states, observations, dt, elapsed_s):
+                return {"V0": VehicleControl(brake=1.0)}, False
+
+        ticks = MultiAgentRunner(_DummyCoord(), api=_EndedAPI(), target_hz=20.0).run()  # type: ignore[arg-type]
+        self.assertEqual(calls["set_controls"], 1, "Runner must break immediately on 'Mission has ended'!")
+        self.assertEqual(ticks, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ from core import (  # noqa: E402
 from robust_longitudinal import RobustLongitudinalController  # noqa: E402
 from scenes.vla.vla_camera_projection import CropCollector  # noqa: E402
 from scenes.vla.vla_perception import (  # noqa: E402
+    AsyncOCRWorker,
     OCRStabilizer,
     ParsedInstruction,
     SignboardOCR,
@@ -121,7 +122,8 @@ class VLATextNavigationController(BaseSceneController):
         instruction_override: str | None = None,
         ocr_interval_frames: int = 2,
         collect_crops_dir: str | Path | None = None,
-        doorway_probe_hold_s: float = 5.5,
+        doorway_probe_hold_s: float = 3.0,
+        async_ocr: bool = True,
     ) -> None:
         super().__init__(config or _build_vla_config())
         self.lat_ctrl = LateralController(self.config.vehicle, self.config.lateral)
@@ -133,21 +135,27 @@ class VLATextNavigationController(BaseSceneController):
         self._instruction_override = instruction_override
         self._ocr_interval = max(1, ocr_interval_frames)
         self._doorway_probe_hold_s = max(2.0, float(doorway_probe_hold_s))
+        use_sync_ocr = (not async_ocr) or (not isinstance(self.ocr, SignboardOCR))
+        self._ocr_worker = AsyncOCRWorker(sync_mode=use_sync_ocr, name="VLA-T1-OCR")
 
         self.state: VLANavState = VLANavState.SCAN_SIGNBOARD
         self.parsed_instruction: ParsedInstruction | None = None
+        self._last_locked_instruction: ParsedInstruction | None = None
         self.nav_path: ReferencePath | None = None
         self.goal_xy: tuple[float, float] | None = None
         self.target_slot: ParkingSlot | None = None
         self._doorway_candidates: list[tuple[float, float]] = []
         self._frame_count: int = 0
         self._scan_elapsed: float = 0.0
+        self._scan_attempts: int = 0
+        self._was_restarted: bool = False
         self._hold_done_elapsed: float = 0.0
         self._blocked_timer: float = 0.0
         self._last_vla_output: VLAExtensionOutput | None = None
         self._logged_sensors: bool = False
         self._prev_ego_xy: tuple[float, float] | None = None
         self._prev_used_time: float | None = None
+        self._prev_speed: float = 0.0
 
     def _reset_episode_state(self, keep_plant_id: bool = False) -> None:
         old_lon = self.lon_ctrl
@@ -162,6 +170,7 @@ class VLATextNavigationController(BaseSceneController):
         if keep_plant_id:
             self.parking.lon.copy_plant_identification_from(self.lon_ctrl)
         self.stabilizer.reset()
+        self._ocr_worker.reset()
 
         self.state = VLANavState.SCAN_SIGNBOARD
         self.parsed_instruction = None
@@ -171,6 +180,7 @@ class VLATextNavigationController(BaseSceneController):
         self._doorway_candidates = []
         self._frame_count = 0
         self._scan_elapsed = 0.0
+        self._scan_attempts = 0
         self._hold_done_elapsed = 0.0
         self._blocked_timer = 0.0
         self._last_vla_output = None
@@ -183,11 +193,15 @@ class VLATextNavigationController(BaseSceneController):
         self._logged_sensors = False
         self._prev_ego_xy = None
         self._prev_used_time = None
+        self._prev_speed = 0.0
+        self._last_locked_instruction = None
+        self._was_restarted = False
         self._reset_episode_state(keep_plant_id=False)
 
         # Pre-warm ONNX OCR engine BEFORE main_loop() starts the 100 s scene timer!
         if isinstance(self.ocr, SignboardOCR):
             self.ocr.warm_up()
+        self._ocr_worker.start()
 
         vla_ext = static_data.vla_extension if static_data else None
         if vla_ext is not None:
@@ -198,12 +212,18 @@ class VLATextNavigationController(BaseSceneController):
                 len(vla_ext.regions),
             )
 
+    def on_finish(self, telemetry) -> None:
+        self._ocr_worker.stop()
+        super().on_finish(telemetry)
+
     def _lock_instruction(self, raw_text: str) -> None:
         vla_ext = self.static_data.vla_extension if self.static_data else None
         buildings = list(vla_ext.buildings) if vla_ext else []
         repaired_text = normalize_vla_ocr_text(raw_text, buildings=buildings)
         parsed = parse_navigation_instruction(repaired_text, default_speed_limit_kmh=30.0)
         self.parsed_instruction = parsed
+        self._last_locked_instruction = parsed
+        self._was_restarted = False
         self._last_vla_output = VLAExtensionOutput(text_info=parsed.to_vla_text_output())
         self.state = VLANavState.PLAN_ROUTE
         logger.info(
@@ -234,31 +254,25 @@ class VLATextNavigationController(BaseSceneController):
                 other.append((fid, img))
         return front + other
 
-    def _run_signboard_ocr(self, frames: list[CameraFrame]) -> None:
-        ordered = self._ordered_camera_frames(frames)
-        if not ordered:
-            return
-
-        vla_ext = self.static_data.vla_extension if self.static_data else None
-        buildings = list(vla_ext.buildings) if vla_ext else []
-
-        best_parsed: ParsedInstruction | None = None
-        best_mean_score: float = 0.0
-        # Check front camera first (fast yellow/quad crop -> upper/center ROI -> full), then side cameras only if needed
-        for cam_idx, (cam_id, img) in enumerate(ordered[:3]):
-            board_crops = detect_signboard_crops(img, max_crops=2) if cam_idx == 0 else []
+    def _ocr_signboard_job(
+        self,
+        ordered: list[tuple[str, np.ndarray]],
+        buildings: list,
+        attempt_idx: int,
+    ) -> tuple[ParsedInstruction, float] | None:
+        """Execute fast front-camera-first signboard OCR (runs in AsyncOCRWorker thread)."""
+        cams_to_scan = ordered[:1] if attempt_idx < 2 else ordered[:2]
+        for cam_idx, (cam_id, img) in enumerate(cams_to_scan):
+            board_crops = detect_signboard_crops(img, max_crops=1) if cam_idx == 0 else []
             candidates: list[tuple[np.ndarray, tuple[float, float, float, float] | None]] = [
                 (crop, None) for crop in board_crops
             ]
-            candidates.append((img, (0.06, 0.04, 0.94, 0.80)))
-            if cam_idx == 0 and not board_crops:
-                candidates.append((img, None))
+            candidates.append((img, (0.05, 0.04, 0.95, 0.82)))
 
             for cand_img, roi in candidates:
                 try:
                     res = self.ocr.recognize(cand_img, input_format="bgr", roi=roi, pad_px=12)
                 except TypeError:
-                    # Compatible with mock OCR wrappers that don't accept pad_px
                     res = self.ocr.recognize(cand_img, input_format="bgr", roi=roi)
                 except Exception as exc:  # pragma: no cover
                     logger.warning("VLA-T1 OCR error on cam=%s: %s", cam_id, exc)
@@ -268,39 +282,68 @@ class VLATextNavigationController(BaseSceneController):
                 repaired = normalize_vla_ocr_text(res.text, buildings=buildings)
                 parsed = parse_navigation_instruction(repaired, default_speed_limit_kmh=30.0)
                 if is_valid_navigation_instruction(parsed):
-                    best_parsed = parsed
                     if res.detections:
-                        best_mean_score = sum(d.score for d in res.detections) / len(res.detections)
+                        mean_score = sum(d.score for d in res.detections) / len(res.detections)
                     else:
-                        best_mean_score = 0.85
+                        mean_score = 0.85
                     if self.collector.enabled:
                         self.collector.save_crop("signboards", f"t1_{cam_id}", cand_img)
-                    break
-            if best_parsed is not None:
+                    return parsed, mean_score
+        return None
+
+    def _consume_signboard_ocr_results(self) -> None:
+        results = self._ocr_worker.poll()
+        if not results:
+            return
+        vla_ext = self.static_data.vla_extension if self.static_data else None
+        buildings = list(vla_ext.buildings) if vla_ext else []
+
+        for best_parsed, best_mean_score in results:
+            if self.state != VLANavState.SCAN_SIGNBOARD:
                 break
+            if self.parsed_instruction is None:
+                self.parsed_instruction = best_parsed
+                self._last_vla_output = VLAExtensionOutput(text_info=best_parsed.to_vla_text_output())
 
-        if best_parsed is None:
+            # Fast-lock when single high-confidence read already cleanly matches a known building or empty slot!
+            matched_clean = False
+            if best_parsed.requires_empty_slot:
+                matched_clean = True
+            elif buildings and best_parsed.location_phrase:
+                _, bsim = match_building(best_parsed.location_phrase, buildings, min_similarity=0.55)
+                matched_clean = bsim >= 0.55
+
+            if (
+                best_mean_score >= 0.80
+                and matched_clean
+                and best_parsed.time_limit_s is not None
+                and len(best_parsed.ocr_text) >= 14
+            ):
+                self._lock_instruction(best_parsed.ocr_text)
+                return
+
+            stable = self.stabilizer.update(best_parsed.ocr_text)
+            if stable is not None:
+                self._lock_instruction(stable)
+                return
+
+    def _run_signboard_ocr(self, frames: list[CameraFrame]) -> None:
+        self._consume_signboard_ocr_results()
+        if self.state != VLANavState.SCAN_SIGNBOARD:
             return
-
-        if self.parsed_instruction is None:
-            self.parsed_instruction = best_parsed
-            self._last_vla_output = VLAExtensionOutput(text_info=best_parsed.to_vla_text_output())
-
-        # Fast-lock when single high-confidence read already cleanly matches a known building or empty parking slot!
-        matched_clean = False
-        if best_parsed.requires_empty_slot:
-            matched_clean = True
-        elif buildings and best_parsed.location_phrase:
-            _, bsim = match_building(best_parsed.location_phrase, buildings, min_similarity=0.55)
-            matched_clean = bsim >= 0.55
-
-        if best_mean_score >= 0.82 and matched_clean and best_parsed.time_limit_s is not None and len(best_parsed.ocr_text) >= 14:
-            self._lock_instruction(best_parsed.ocr_text)
+        ordered = self._ordered_camera_frames(frames)
+        if not ordered:
             return
-
-        stable = self.stabilizer.update(best_parsed.ocr_text)
-        if stable is not None:
-            self._lock_instruction(stable)
+        if self._ocr_worker.is_busy:
+            return
+        vla_ext = self.static_data.vla_extension if self.static_data else None
+        buildings = list(vla_ext.buildings) if vla_ext else []
+        attempt = self._scan_attempts
+        self._scan_attempts += 1
+        self._ocr_worker.submit(lambda o=ordered, b=buildings, a=attempt: self._ocr_signboard_job(o, b, a))
+        # In deterministic sync mode, immediately consume the inline result on this same tick
+        if self._ocr_worker.sync_mode:
+            self._consume_signboard_ocr_results()
 
     def _plan_route_to_goal(
         self,
@@ -387,7 +430,7 @@ class VLATextNavigationController(BaseSceneController):
                 roads=roads,
             )
             goal_xy = cands[0]
-            self._doorway_candidates = cands[1:5]
+            self._doorway_candidates = cands[1:7]
             logger.info(
                 "VLA-T1 Matched building '%s' (id=%s, pos=(%.1f,%.1f), L=%.1f, W=%.1f, oz=%.1f, sim=%.2f) -> doorway goal (%.2f, %.2f), backups=%s",
                 matched_bld.name,
@@ -428,7 +471,8 @@ class VLATextNavigationController(BaseSceneController):
         kmh = 30.0
         if self.parsed_instruction is not None:
             kmh = min(kmh, max(10.0, self.parsed_instruction.speed_limit_kmh))
-        return kmh / 3.6
+        # Maintain 1.2 km/h margin below limit to guarantee zero overspeed penalty (-50 pts)
+        return max(10.0, kmh - 1.2) / 3.6
 
     @staticmethod
     def _has_close_forward_obstacle(
@@ -470,29 +514,58 @@ class VLATextNavigationController(BaseSceneController):
         ego_yaw = metacar_ori_z_to_yaw(float(pose.ori_z))
         speed = float(msg.main_vehicle.speed)
         actual_gear = msg.main_vehicle.gear if msg.main_vehicle else None
+        actual_throttle = float(msg.main_vehicle.throttle) if msg.main_vehicle else None
+        actual_brake = float(msg.main_vehicle.brake) if msg.main_vehicle else None
         ego_len = float(msg.main_vehicle.length) if msg.main_vehicle.length > 0.5 else self.config.vehicle.length
         ego_w = float(msg.main_vehicle.width) if msg.main_vehicle.width > 0.5 else 2.18
         used_t = float(msg.scene_status.used_time) if msg.scene_status else 0.0
 
-        # Auto-restart detection (handles 100 s timeout auto-reset cleanly without staying stuck in PARKING!)
+        # Auto-restart detection (robust against dt hiccups; handles 100 s timeout auto-reset cleanly!)
         restarted = False
-        if self._prev_ego_xy is not None:
-            if math.hypot(ego_x - self._prev_ego_xy[0], ego_y - self._prev_ego_xy[1]) > 10.0:
-                restarted = True
+        dt_sim_raw = (used_t - self._prev_used_time) if self._prev_used_time is not None else dt_eff
         if self._prev_used_time is not None and used_t + 1.0 < self._prev_used_time:
             restarted = True
+        elif self._prev_ego_xy is not None:
+            jump_dist = math.hypot(ego_x - self._prev_ego_xy[0], ego_y - self._prev_ego_xy[1])
+            max_move = max(14.0, max(abs(speed), abs(self._prev_speed), 10.0) * max(dt_sim_raw, dt_eff, 0.25) + 12.0)
+            if jump_dist > max_move:
+                restarted = True
         self._prev_ego_xy = (ego_x, ego_y)
         self._prev_used_time = used_t
+        self._prev_speed = speed
         if restarted:
-            logger.info("VLA-T1 Auto-restart detected -> resetting navigation state (keeping TC/ABS plant-ID)")
+            logger.info(
+                "VLA-T1 Auto-restart detected (used_t=%.2f, v=%.2f) -> resetting navigation state (keeping TC/ABS plant-ID)",
+                used_t,
+                speed,
+            )
+            self._was_restarted = True
             self._reset_episode_state(keep_plant_id=True)
 
         self._frame_count += 1
 
         if not self._logged_sensors:
             self._logged_sensors = True
-            cams = [c.id for c in (msg.sensor.ego_rgb_cams or [])] if msg.sensor else []
+            ego_cams = list(msg.sensor.ego_rgb_cams or []) if msg.sensor else []
+            cams = [c.id for c in ego_cams]
             logger.info("VLA-T1 Ego=(%.2fx%.2f) Cams=%s Frames=%d", ego_len, ego_w, cams, len(frames))
+            for ci in ego_cams[:6]:
+                cpos = getattr(ci, "position", None)
+                cori = getattr(ci, "orientation", None)
+                logger.info(
+                    "  Cam id=%s pos=(%.2f,%.2f,%.2f) ori=(%.1f,%.1f,%.1f) fov=%.1f size=%dx%d K=%s",
+                    ci.id,
+                    float(getattr(cpos, "x", 0.0)) if cpos else 0.0,
+                    float(getattr(cpos, "y", 0.0)) if cpos else 0.0,
+                    float(getattr(cpos, "z", 0.0)) if cpos else 0.0,
+                    float(getattr(cori, "ori_x", 0.0)) if cori else 0.0,
+                    float(getattr(cori, "ori_y", 0.0)) if cori else 0.0,
+                    float(getattr(cori, "ori_z", 0.0)) if cori else 0.0,
+                    float(getattr(ci, "fov", 0.0)),
+                    int(getattr(ci, "image_width", 0)),
+                    int(getattr(ci, "image_height", 0)),
+                    [round(float(x), 1) for x in (getattr(ci, "intrinsic_matrix", None) or [])[:6]],
+                )
             # Log complete VLA static geometry inside step() after SingleVehicleRunner attaches diag FileHandler!
             vla_ext = self.static_data.vla_extension if self.static_data else None
             if vla_ext is not None:
@@ -525,22 +598,45 @@ class VLATextNavigationController(BaseSceneController):
                         float(r.width),
                     )
 
-        # Phase 1: Scan signboard OCR
+        # Phase 1: Scan signboard OCR (non-blocking background worker!)
         if self.state == VLANavState.SCAN_SIGNBOARD:
             self._scan_elapsed += dt_eff
-            if self._frame_count % self._ocr_interval == 1 or self._ocr_interval == 1:
+            self._consume_signboard_ocr_results()
+            if self.state == VLANavState.SCAN_SIGNBOARD and (
+                self._frame_count % self._ocr_interval == 1 or self._ocr_interval == 1
+            ):
                 self._run_signboard_ocr(frames)
 
             if self.state == VLANavState.SCAN_SIGNBOARD and self.parsed_instruction is not None and self._scan_elapsed >= 0.8:
-                self.state = VLANavState.PLAN_ROUTE
+                self._lock_instruction(self.parsed_instruction.ocr_text)
+
+            # Fallback after auto-restart if signboard is no longer in front of respawned ego
+            if (
+                self.state == VLANavState.SCAN_SIGNBOARD
+                and self._was_restarted
+                and self._last_locked_instruction is not None
+                and self._scan_elapsed >= 2.2
+                and abs(speed) <= 0.25
+            ):
+                logger.info(
+                    "VLA-T1 Post-restart fallback: reusing previously locked instruction '%s'",
+                    self._last_locked_instruction.ocr_text,
+                )
+                self._lock_instruction(self._last_locked_instruction.ocr_text)
 
             if self.state == VLANavState.SCAN_SIGNBOARD:
                 blocked_front = self._has_close_forward_obstacle(
                     ego_x, ego_y, ego_yaw, ego_len, ego_w, msg.obstacles, look_ahead=1.4, clearance=0.8
                 )
-                if self._scan_elapsed < 1.0 or blocked_front:
+                # Always brake cleanly to standstill if moving on respawn so we never overshoot the signboard!
+                if abs(speed) > 0.20 or self._scan_elapsed < 1.2 or blocked_front:
                     lon_out = self.lon_ctrl.compute(
-                        ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear
+                        ego_speed=speed,
+                        dt=dt_eff,
+                        force_hold=True,
+                        actual_gear=actual_gear,
+                        actual_throttle=actual_throttle,
+                        actual_brake=actual_brake,
                     )
                     vc = VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
                 else:
@@ -550,6 +646,8 @@ class VLATextNavigationController(BaseSceneController):
                         speed_limit_mps=2.0,
                         steering_cmd=0.0,
                         actual_gear=actual_gear,
+                        actual_throttle=actual_throttle,
+                        actual_brake=actual_brake,
                     )
                     vc = VehicleControl(throttle=lon_out.throttle, brake=lon_out.brake, steering=0.0, gear=lon_out.gear)
                 return vc, self._last_vla_output
@@ -597,11 +695,18 @@ class VLATextNavigationController(BaseSceneController):
                 return vc, self._last_vla_output
 
             # Arrived inside the 8m x 8m building doorway zone
-            if self.target_slot is None and dist_goal <= 1.3 and abs(speed) <= 0.18:
+            if self.target_slot is None and dist_goal <= 1.8 and abs(speed) <= 0.18:
                 self.state = VLANavState.HOLD_DONE
                 self._hold_done_elapsed = 0.0
                 logger.info("VLA-T1 Arrived at doorway goal (%.2f, %.2f) (dist=%.2f m) -> HOLD_DONE", self.goal_xy[0], self.goal_xy[1], dist_goal)
-                lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear)
+                lon_out = self.lon_ctrl.compute(
+                    ego_speed=speed,
+                    dt=dt_eff,
+                    force_hold=True,
+                    actual_gear=actual_gear,
+                    actual_throttle=actual_throttle,
+                    actual_brake=actual_brake,
+                )
                 return (
                     VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear),
                     self._last_vla_output,
@@ -667,6 +772,8 @@ class VLATextNavigationController(BaseSceneController):
                 slope_rad=slope_rad,
                 steering_cmd=lat_out.steering,
                 actual_gear=actual_gear,
+                actual_throttle=actual_throttle,
+                actual_brake=actual_brake,
             )
             vc = VehicleControl(
                 throttle=lon_out.throttle,
@@ -712,7 +819,14 @@ class VLATextNavigationController(BaseSceneController):
             )
             self._plan_route_to_goal(ego_x, ego_y, ego_yaw, next_goal, msg, use_trajectory_shortcut=False)
 
-        lon_out = self.lon_ctrl.compute(ego_speed=speed, dt=dt_eff, force_hold=True, actual_gear=actual_gear)
+        lon_out = self.lon_ctrl.compute(
+            ego_speed=speed,
+            dt=dt_eff,
+            force_hold=True,
+            actual_gear=actual_gear,
+            actual_throttle=actual_throttle,
+            actual_brake=actual_brake,
+        )
         return (
             VehicleControl(throttle=0.0, brake=lon_out.brake, steering=0.0, gear=lon_out.gear),
             self._last_vla_output,

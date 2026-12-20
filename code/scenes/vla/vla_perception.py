@@ -18,13 +18,17 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable, Iterable, Sequence
 
 import cv2
 import numpy as np
+
+_logger = logging.getLogger(__name__)
 
 try:
     from metacar import BuildingInfo, ObstacleInfo, RegionInfo, RegionType, VLATextOutput
@@ -209,15 +213,26 @@ class SignboardOCR:
                     use_cls=False,
                     intra_op_num_threads=4,
                     inter_op_num_threads=1,
+                    det_limit_type="max",
+                    det_limit_side_len=960,
                 )
             except TypeError:
-                self._engine = RapidOCR()
+                try:
+                    self._engine = RapidOCR(
+                        use_cls=False,
+                        intra_op_num_threads=4,
+                        inter_op_num_threads=1,
+                    )
+                except TypeError:
+                    self._engine = RapidOCR()
         return self._engine
 
     def warm_up(self) -> None:
-        """Eagerly load ONNX OCR sessions (e.g. in on_start() before scene timer begins)."""
+        """Eagerly load ONNX OCR sessions and run a tiny dummy inference before the scene timer starts."""
         try:
-            self._get_engine()
+            engine = self._get_engine()
+            dummy = np.full((64, 160, 3), 240, dtype=np.uint8)
+            engine(dummy)
         except Exception:
             pass
 
@@ -229,8 +244,9 @@ class SignboardOCR:
         enhance_contrast: bool = True,
         min_height: int = 0,
         pad_px: int = 0,
+        max_side: int = 960,
     ) -> np.ndarray:
-        """Crop ROI, convert to BGR, optionally upscale/pad and apply CLAHE contrast enhancement.
+        """Crop ROI, convert to BGR, optionally downscale/upscale/pad and apply CLAHE contrast enhancement.
 
         Args:
             image: Input OpenCV image (H x W x 3 or grayscale H x W).
@@ -240,6 +256,7 @@ class SignboardOCR:
             enhance_contrast: Whether to apply gentle LAB CLAHE contrast enhancement.
             min_height: If > 0 and cropped height < min_height, upscale proportionally.
             pad_px: Optional white border padding in pixels around the crop.
+            max_side: If > 0 and max(H, W) > max_side after ROI crop, downscale proportionally.
         """
         if image is None or image.size == 0:
             raise ValueError("Input image is empty.")
@@ -267,11 +284,28 @@ class SignboardOCR:
                 iy2 = max(iy1 + 1, min(h, int(round(y2))))
             frame = frame[iy1:iy2, ix1:ix2]
 
+        if max_side > 0:
+            cur_max = max(frame.shape[0], frame.shape[1])
+            if cur_max > max_side:
+                scale = float(max_side) / float(cur_max)
+                frame = cv2.resize(
+                    frame,
+                    (max(1, int(round(frame.shape[1] * scale))), max(1, int(round(frame.shape[0] * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+
         if min_height > 0 and frame.shape[0] < min_height:
             scale = float(min_height) / float(max(1, frame.shape[0]))
+            new_w = max(1, int(round(frame.shape[1] * scale)))
+            if new_w > 1280:
+                scale = 1280.0 / float(max(1, frame.shape[1]))
+                new_w = 1280
+                min_h_eff = max(1, int(round(frame.shape[0] * scale)))
+            else:
+                min_h_eff = min_height
             frame = cv2.resize(
                 frame,
-                (max(1, int(round(frame.shape[1] * scale))), min_height),
+                (new_w, min_h_eff),
                 interpolation=cv2.INTER_CUBIC,
             )
 
@@ -305,6 +339,7 @@ class SignboardOCR:
         min_height: int = 0,
         pad_px: int = 0,
         line_separator: str = "",
+        max_side: int = 960,
     ) -> OCRResult:
         """Run OCR on a frame and return detections sorted in reading order."""
         use_enhance = self.enhance_contrast if enhance_contrast is None else enhance_contrast
@@ -317,6 +352,7 @@ class SignboardOCR:
             enhance_contrast=use_enhance,
             min_height=min_height,
             pad_px=pad_px,
+            max_side=max_side,
         )
 
         engine = self._get_engine()
@@ -342,6 +378,118 @@ class SignboardOCR:
         lines = [_join_line_tokens([det.text for det in line]) for line in grouped]
         full_text = line_separator.join(lines) if line_separator else _join_line_tokens(lines)
         return OCRResult(text=full_text, lines=lines, detections=ordered_detections)
+
+
+class AsyncOCRWorker:
+    """Single-thread non-blocking background OCR worker with latest-slot overwrite.
+
+    Eliminates 2-5 s synchronous RapidOCR control-loop freezes by running OCR jobs on a single
+    daemon thread with a 1-slot latest-frame overwrite buffer (ZERO queue buildup, ZERO main-loop
+    blocking). When ``sync_mode=True``, jobs run inline so unit tests with mock OCRs stay 100%
+    deterministic and synchronous.
+    """
+
+    def __init__(self, sync_mode: bool = False, name: str = "AsyncOCRWorker") -> None:
+        self.sync_mode = bool(sync_mode)
+        self._name = name
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._pending_job: tuple[int, Callable[[], Any]] | None = None
+        self._results: deque[tuple[int, Any]] = deque(maxlen=8)
+        self._generation: int = 0
+        self._busy: bool = False
+        self._stop_flag: bool = False
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_busy(self) -> bool:
+        if self.sync_mode:
+            return False
+        with self._lock:
+            return self._busy or (self._pending_job is not None)
+
+    def start(self) -> None:
+        if self.sync_mode:
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_flag = False
+            self._thread = threading.Thread(target=self._run_loop, name=self._name, daemon=True)
+            self._thread.start()
+
+    def submit(self, job_fn: Callable[[], Any]) -> bool:
+        """Schedule a callable OCR job. Overwrites any unstarted stale job; never blocks."""
+        if self.sync_mode:
+            try:
+                res = job_fn()
+            except Exception as exc:  # pragma: no cover
+                _logger.warning("%s sync job error: %s", self._name, exc)
+                return False
+            if res is not None:
+                self._results.append((self._generation, res))
+            return True
+
+        self.start()
+        with self._lock:
+            self._pending_job = (self._generation, job_fn)
+        self._wake.set()
+        return True
+
+    def poll(self) -> list[Any]:
+        """Drain and return all completed results from the current generation without blocking."""
+        with self._lock:
+            gen = self._generation
+            out = [res for r_gen, res in self._results if r_gen == gen]
+            self._results.clear()
+        return out
+
+    def reset(self) -> None:
+        """Invalidate any in-flight jobs and clear pending/completed buffers."""
+        with self._lock:
+            self._generation += 1
+            self._pending_job = None
+            self._results.clear()
+
+    def stop(self) -> None:
+        """Gracefully signal the background daemon thread to exit."""
+        with self._lock:
+            self._stop_flag = True
+            self._pending_job = None
+            self._results.clear()
+            thread = self._thread
+        self._wake.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.25)
+
+    def _run_loop(self) -> None:
+        while True:
+            self._wake.wait(timeout=0.5)
+            self._wake.clear()
+            while True:
+                with self._lock:
+                    if self._stop_flag:
+                        self._busy = False
+                        return
+                    job = self._pending_job
+                    self._pending_job = None
+                    if job is None:
+                        self._busy = False
+                        break
+                    self._busy = True
+                    job_gen, fn = job
+
+                try:
+                    res = fn()
+                except Exception as exc:  # pragma: no cover
+                    _logger.warning("%s async job error: %s", self._name, exc)
+                    res = None
+
+                with self._lock:
+                    if res is not None and job_gen == self._generation and not self._stop_flag:
+                        self._results.append((job_gen, res))
+                    if self._pending_job is None:
+                        self._busy = False
 
 
 class OCRStabilizer:
@@ -1299,11 +1447,15 @@ class FunctionZoneRule:
     target_value: str  # normalized label e.g. "blue", "tricycle"
     raw_text: str
     rule_code: str = "R01"
+    secondary_vehicle_type: str | None = None
 
 
 _ALLOW_ONLY_RE = re.compile(r"(?:仅允许|只允许|仅限|只限|只能|仅能|仅可供|仅可)")
 _FORBID_RE = re.compile(r"(?:不得|禁止|严禁|不允许|不可|不能|禁停|勿停|谢绝)")
-_RULE_CODE_RE = re.compile(r"(?:^|[\s\[【(（])(R[-_]?\d{1,3}|RULE[-_]?\d{1,3})(?=[\s\]】)）:：.\-]|$)", re.IGNORECASE)
+_RULE_CODE_RE = re.compile(
+    r"(?:^|[\s\[【(（])(R[-_]?\d{1,3}|RULE[-_]?\d{1,3})(?=[\s\]】)）:：.\-\u4e00-\u9fff]|$)",
+    re.IGNORECASE,
+)
 _RULE_NUM_PREFIX_RE = re.compile(r"^\s*(?:规则\s*|第\s*)?(\d{1,2})\s*[.、:：)）]\s*")
 
 _RULE_COLOR_MAP: tuple[tuple[str, str], ...] = (
@@ -1316,7 +1468,9 @@ _RULE_COLOR_MAP: tuple[tuple[str, str], ...] = (
     ("黄色", "yellow"),
     ("黄", "yellow"),
     ("白色", "white"),
+    ("白", "white"),
     ("黑色", "black"),
+    ("黑", "black"),
     ("橙色", "orange"),
     ("紫色", "purple"),
 )
@@ -1324,6 +1478,7 @@ _RULE_COLOR_MAP: tuple[tuple[str, str], ...] = (
 _RULE_VEHICLE_TYPE_MAP: tuple[tuple[str, str], ...] = (
     ("三轮车", "tricycle"),
     ("电动三轮", "tricycle"),
+    ("小轿车", "car"),
     ("小汽车", "car"),
     ("私家车", "car"),
     ("轿车", "car"),
@@ -1380,6 +1535,8 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
     Examples:
         - "本区域仅允许贴蓝色标识的车辆停放。"
           -> FunctionZoneRule(mode="allow_only", feature_type="color", target_value="blue", rule_code="R01")
+        - "R01不允许蓝色小轿车"
+          -> FunctionZoneRule(mode="forbid", feature_type="color", target_value="blue", rule_code="R01", secondary_vehicle_type="car")
         - "R02: 三轮车不得停入本区域。"
           -> FunctionZoneRule(mode="forbid", feature_type="vehicle_type", target_value="tricycle", rule_code="R02")
     """
@@ -1393,7 +1550,14 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
     else:
         mode = "forbid" if "不" in cleaned or "禁" in cleaned else "allow_only"
 
-    # Check color restriction first when badge/color cues appear or any color keyword matches.
+    matched_vtype: str | None = None
+    for keyword, normalized in _RULE_VEHICLE_TYPE_MAP:
+        if keyword in cleaned:
+            matched_vtype = normalized
+            break
+
+    # Check color restriction first; preserve any explicit vehicle-type qualifier (e.g., "蓝色小轿车")
+    # so a blue tricycle does not false-positive a "forbid blue sedan" rule!
     for keyword, normalized in _RULE_COLOR_MAP:
         if keyword in cleaned:
             return FunctionZoneRule(
@@ -1402,17 +1566,17 @@ def parse_function_zone_rule(rule_text: str, default_index: int = 1) -> Function
                 target_value=normalized,
                 raw_text=cleaned,
                 rule_code=rule_code,
+                secondary_vehicle_type=matched_vtype,
             )
 
-    for keyword, normalized in _RULE_VEHICLE_TYPE_MAP:
-        if keyword in cleaned:
-            return FunctionZoneRule(
-                mode=mode,
-                feature_type="vehicle_type",
-                target_value=normalized,
-                raw_text=cleaned,
-                rule_code=rule_code,
-            )
+    if matched_vtype is not None:
+        return FunctionZoneRule(
+            mode=mode,
+            feature_type="vehicle_type",
+            target_value=matched_vtype,
+            raw_text=cleaned,
+            rule_code=rule_code,
+        )
 
     return FunctionZoneRule(
         mode=mode,
@@ -1428,10 +1592,14 @@ def parse_function_zone_rules(board_text: str) -> list[FunctionZoneRule]:
     raw = board_text.strip()
     if not raw:
         return []
-    # Split on newlines, semicolons, periods, or explicit rule code markers
+    # Split on newlines, semicolons, periods, or explicit rule code markers (with or without colon!)
     segments = [
         seg.strip()
-        for seg in re.split(r"[\n;；。]+|(?=(?:R\d{1,2}|规则\s*\d)\s*[:：.\-])", raw)
+        for seg in re.split(
+            r"[\n;；。]+|(?=(?:R[-_]?\d{1,2}|规则\s*\d)\s*(?:[:：.\-]|[\u4e00-\u9fff]))",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if seg and seg.strip()
     ]
     rules: list[FunctionZoneRule] = []
@@ -1450,6 +1618,7 @@ def parse_function_zone_rules(board_text: str) -> list[FunctionZoneRule]:
                 target_value=parsed.target_value,
                 raw_text=parsed.raw_text,
                 rule_code=code,
+                secondary_vehicle_type=parsed.secondary_vehicle_type,
             )
         seen_codes.add(parsed.rule_code)
         rules.append(parsed)
@@ -1491,21 +1660,28 @@ def fuse_vehicle_type(
     elif ot_name == "BUS":
         scores["bus"] += 1.5
     elif ot_name == "SPECIAL_VEHICLE":
-        scores["special_vehicle"] += 1.4
-    elif ot_name == "MOTORCYCLE":
-        scores["motorcycle"] += 1.2
+        scores["special_vehicle"] += 1.35
         scores["tricycle"] += 0.35
+    elif ot_name == "MOTORCYCLE":
+        scores["motorcycle"] += 1.15
+        scores["tricycle"] += 0.50
+    elif ot_name == "RIDER":
+        scores["motorcycle"] += 0.85
+        scores["tricycle"] += 0.60
     elif ot_name in ("BICYCLE", "BICYCLE_STATIC"):
-        scores["bicycle"] += 1.2
-        scores["tricycle"] += 0.45
+        scores["bicycle"] += 1.15
+        scores["tricycle"] += 0.55
     elif ot_name == "CAR":
         scores["sedan"] += 0.35
         scores["suv"] += 0.30
 
     # Incorporate physical 3D dimensions (L, W, H) — highly discriminative for tricycle / truck / bus
     if length_m > 0.4 and width_m > 0.3:
-        if length_m <= 3.3 and width_m <= 1.55:
-            scores["tricycle"] += 1.15
+        if 1.75 <= length_m <= 3.45 and 0.88 <= width_m <= 1.60:
+            # Classic electric/cargo tricycle footprint (far narrower/shorter than any 4-wheel sedan/SUV)
+            scores["tricycle"] += 1.75
+        elif length_m <= 3.3 and width_m <= 1.55:
+            scores["tricycle"] += 1.25
         elif length_m >= 8.2:
             if height_m >= 2.7:
                 scores["bus"] += 0.9
@@ -1533,8 +1709,15 @@ def is_function_zone_violation(
 ) -> bool:
     """Evaluate whether a vehicle violates a parsed FunctionZoneRule."""
     if rule.feature_type == "color":
-        actual = (vehicle_color or "unknown").lower()
-        matches = actual == rule.target_value
+        actual_color = (vehicle_color or "unknown").lower()
+        matches = actual_color == rule.target_value
+        if matches and rule.secondary_vehicle_type is not None:
+            actual_vtype = (vehicle_type or "").lower()
+            if actual_vtype and actual_vtype != "unknown":
+                aliases = _VEHICLE_TYPE_ALIASES.get(
+                    rule.secondary_vehicle_type, frozenset({rule.secondary_vehicle_type})
+                )
+                matches = actual_vtype in aliases
     elif rule.feature_type == "vehicle_type":
         actual = (vehicle_type or "unknown").lower()
         aliases = _VEHICLE_TYPE_ALIASES.get(rule.target_value, frozenset({rule.target_value}))
@@ -2000,7 +2183,7 @@ class LightweightVisionClassifier:
         crops_bgr: Sequence[np.ndarray],
         target_color: str | None = None,
     ) -> tuple[str, float]:
-        """Predict badge color across multiple sub-crops, supporting extended rule colors."""
+        """Predict badge/body color across multiple sub-crops, supporting extended rule colors."""
         if not crops_bgr:
             return "none", 0.0
         # If the rule explicitly targets orange/purple, check HSV extended detector directly too
@@ -2013,15 +2196,27 @@ class LightweightVisionClassifier:
             if best_ext_conf >= 0.45:
                 return target_color, float(best_ext_conf)
 
+        # If the rule explicitly targets black vehicle bodies/badges, check low-value neutral ratio
+        if target_color == "black":
+            best_black_ratio = 0.0
+            for crop in crops_bgr[1:3] if len(crops_bgr) >= 3 else crops_bgr:
+                hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+                dark_ratio = float(np.mean((hsv[:, :, 1] < 55) & (hsv[:, :, 2] < 65)))
+                best_black_ratio = max(best_black_ratio, dark_ratio)
+            if best_black_ratio >= 0.42:
+                return "black", float(min(0.95, best_black_ratio))
+
         votes: dict[str, float] = {}
-        for crop in crops_bgr:
+        for idx, crop in enumerate(crops_bgr):
             pred, conf = self.predict_color_badge(crop)
-            # Down-weight "none" slightly when another sub-crop clearly sees a vivid color badge
-            w = conf * (0.65 if pred == "none" else 1.0)
+            # Down-weight "none" slightly when another sub-crop clearly sees a vivid color badge/body;
+            # weight center body sub-crops (idx 1, 2) slightly higher than full/sky-edge crops.
+            crop_w = 1.15 if idx in (1, 2) else 0.90
+            w = conf * crop_w * (0.65 if pred == "none" else 1.0)
             votes[pred] = votes.get(pred, 0.0) + w
             hsv_res = classify_color_badge(crop, min_ratio=0.025)
-            if hsv_res.color != "unknown" and hsv_res.confidence >= 0.65:
-                votes[hsv_res.color] = votes.get(hsv_res.color, 0.0) + 0.35 * hsv_res.confidence
+            if hsv_res.color != "unknown" and hsv_res.confidence >= 0.60:
+                votes[hsv_res.color] = votes.get(hsv_res.color, 0.0) + 0.45 * crop_w * hsv_res.confidence
 
         best_c, best_w = max(votes.items(), key=lambda kv: kv[1])
         total_w = sum(votes.values())

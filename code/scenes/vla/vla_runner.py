@@ -117,6 +117,8 @@ class UnifiedVLAController(BaseSceneController):
         if self.task_mode == "auto" and self.static_data is not None:
             new_key = detect_vla_task_type(self.static_data, new_name)
             if new_key != self._active_task:
+                if self._delegate is not None and hasattr(self._delegate, "_ocr_worker"):
+                    self._delegate._ocr_worker.stop()
                 self._active_task = new_key
                 self._delegate = self._build_delegate(new_key)
                 self._delegate.on_start(self.static_data)
@@ -124,6 +126,11 @@ class UnifiedVLAController(BaseSceneController):
                 return
         if self._delegate is not None:
             self._delegate.on_sub_scene_change(old_name, new_name)
+
+    def on_finish(self, telemetry) -> None:
+        if self._delegate is not None:
+            self._delegate.on_finish(telemetry)
+        super().on_finish(telemetry)
 
     def step(
         self,

@@ -75,8 +75,9 @@ class MultiAgentRunner:
         task_def: ScenarioTaskDefinition,
         observations: Mapping[str, ScenarioObservation],
     ) -> None:
+        junction_arms = list(getattr(static_data, "junction_arms", None) or [])
         logger.info(
-            "MultiAgent Task: id=%s name=%s problem=%s seed=%d roads=%d vehicles=%d static_objs=%d sig_approaches=%d",
+            "MultiAgent Task: id=%s name=%s problem=%s seed=%d roads=%d vehicles=%d static_objs=%d sig_approaches=%d junction_arms=%d",
             task_def.scenario_id,
             task_def.scenario_name,
             task_def.problem_type,
@@ -85,7 +86,25 @@ class MultiAgentRunner:
             len(static_data.vehicles),
             len(static_data.static_objects),
             len(static_data.traffic_signal_approaches),
+            len(junction_arms),
         )
+        for arm in junction_arms:
+            sl = getattr(arm, "stop_line", None)
+            sl_str = (
+                f"({float(sl[0].x):.1f},{float(sl[0].y):.1f})-({float(sl[1].x):.1f},{float(sl[1].y):.1f})"
+                if sl and len(sl) >= 2
+                else "-"
+            )
+            logger.info(
+                "  JunctionArm arm=%s->opp=%s in=(%s:%s) out=(%s:%s) stop_line=%s",
+                getattr(arm, "arm", "?"),
+                getattr(arm, "opposite_arm", "?"),
+                getattr(arm, "inbound_road_id", ""),
+                getattr(arm, "inbound_lane_id", ""),
+                getattr(arm, "exit_road_id", ""),
+                getattr(arm, "exit_lane_id", ""),
+                sl_str,
+            )
         for v in static_data.vehicles:
             logger.info(
                 "  Vehicle id=%s role=%s size=(%.2fx%.2fx%.2f) vmax=%.2f m/s",
@@ -198,6 +217,23 @@ class MultiAgentRunner:
                 t_start = time.monotonic()
                 t_prev = t_start
                 dumped_frame0 = False
+                prev_sig_cnt = -1
+                prev_rb_act = False
+                prev_unlocked_dest = -1
+                prev_owner = ""
+                prev_phase = ""
+                step_ms_acc = 0.0
+                tick_ms_acc = 0.0
+                win_ticks = 0
+
+                def _is_mission_ended_error(exc: Exception) -> bool:
+                    msg = str(exc).lower()
+                    return (
+                        "mission has ended" in msg
+                        or "locked by the judge" in msg
+                        or "session has ended" in msg
+                        or "task has ended" in msg
+                    )
 
                 while True:
                     now = time.monotonic()
@@ -218,6 +254,9 @@ class MultiAgentRunner:
                         logger.info("MultiAgent simulation disconnected cleanly: %s", exc)
                         break
                     except ScenarioAPIError as exc:
+                        if _is_mission_ended_error(exc):
+                            logger.info("MultiAgent mission ended by judge during query: %s", exc)
+                            break
                         logger.warning("Transient API query error: %s", exc)
                         time.sleep(0.05)
                         continue
@@ -226,7 +265,54 @@ class MultiAgentRunner:
                         dumped_frame0 = True
                         self._dump_initial_diagnostics(static_data, task_def, observations)
 
+                    # Log key mission state transitions immediately
+                    if ticks > 0:
+                        if task_state.verified_signal_count != prev_sig_cnt:
+                            logger.info(
+                                "[Event t=%.1fs] Signals verified: %d -> %d/%d",
+                                elapsed_s,
+                                prev_sig_cnt,
+                                task_state.verified_signal_count,
+                                task_state.total_signal_count,
+                            )
+                        if task_state.roadblock_active != prev_rb_act:
+                            logger.info(
+                                "[Event t=%.1fs] Roadblock active: %s -> %s",
+                                elapsed_s,
+                                prev_rb_act,
+                                task_state.roadblock_active,
+                            )
+                        if task_state.unlocked_destination_count != prev_unlocked_dest:
+                            logger.info(
+                                "[Event t=%.1fs] Destinations unlocked: %d -> %d/%d",
+                                elapsed_s,
+                                prev_unlocked_dest,
+                                task_state.unlocked_destination_count,
+                                task_state.total_destination_count,
+                            )
+                        if task_state.intersection_owner != prev_owner:
+                            logger.info(
+                                "[Event t=%.1fs] Intersection owner: %s -> %s",
+                                elapsed_s,
+                                prev_owner or "-",
+                                task_state.intersection_owner or "-",
+                            )
+                        if task_state.phase != prev_phase:
+                            logger.info(
+                                "[Event t=%.1fs] Phase: %s -> %s",
+                                elapsed_s,
+                                prev_phase or "-",
+                                task_state.phase or "-",
+                            )
+                    prev_sig_cnt = task_state.verified_signal_count
+                    prev_rb_act = task_state.roadblock_active
+                    prev_unlocked_dest = task_state.unlocked_destination_count
+                    prev_owner = task_state.intersection_owner
+                    prev_phase = task_state.phase
+
+                    t_step0 = time.monotonic()
                     controls, done = self.coordinator.step(api, task_state, states, observations, dt, elapsed_s)
+                    step_ms_acc += (time.monotonic() - t_step0) * 1000.0
 
                     # Ensure every active vehicle receives a heartbeat control command
                     for vid in states:
@@ -239,6 +325,9 @@ class MultiAgentRunner:
                         logger.info("MultiAgent control channel closed: %s", exc)
                         break
                     except ScenarioAPIError as exc:
+                        if _is_mission_ended_error(exc):
+                            logger.info("MultiAgent mission ended by judge during control send: %s", exc)
+                            break
                         logger.warning("Transient set_vehicle_controls error: %s", exc)
 
                     for vid, st in states.items():
@@ -267,10 +356,15 @@ class MultiAgentRunner:
                             ]
                         )
 
+                    loop_dur = time.monotonic() - now
+                    tick_ms_acc += loop_dur * 1000.0
+                    win_ticks += 1
                     ticks += 1
                     if ticks % 100 == 0:
+                        avg_step = step_ms_acc / max(1, win_ticks)
+                        avg_tick = tick_ms_acc / max(1, win_ticks)
                         logger.info(
-                            "[Tick %d t=%.1fs] phase=%s sig=%d/%d rb_act=%s owner=%s",
+                            "[Tick %d t=%.1fs] phase=%s sig=%d/%d rb_act=%s owner=%s dest=%d/%d | avg_step=%.1fms avg_tick=%.1fms",
                             ticks,
                             elapsed_s,
                             task_state.phase,
@@ -278,13 +372,19 @@ class MultiAgentRunner:
                             task_state.total_signal_count,
                             task_state.roadblock_active,
                             task_state.intersection_owner or "-",
+                            task_state.unlocked_destination_count,
+                            task_state.total_destination_count,
+                            avg_step,
+                            avg_tick,
                         )
+                        step_ms_acc = 0.0
+                        tick_ms_acc = 0.0
+                        win_ticks = 0
 
                     if done:
                         logger.info("Coordinator signaled completion at t=%.2fs (ticks=%d).", elapsed_s, ticks)
                         break
 
-                    loop_dur = time.monotonic() - now
                     sleep_s = self.target_dt - loop_dur
                     if sleep_s > 0.002:
                         time.sleep(sleep_s)

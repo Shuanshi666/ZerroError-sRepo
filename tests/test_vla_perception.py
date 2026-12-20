@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -15,16 +16,19 @@ import numpy as np
 from metacar import BuildingInfo, ObstacleInfo, ObstacleType, RegionInfo, RegionType, VLATextOutput
 
 from scenes.vla.vla_perception import (
+    AsyncOCRWorker,
     OCRDetection,
     OCRStabilizer,
     SignboardOCR,
     check_parking_violations,
     classify_color_badge,
     extract_sticker_ids,
+    fuse_vehicle_type,
     is_function_zone_violation,
     match_building,
     normalized_levenshtein_similarity,
     parse_function_zone_rule,
+    parse_function_zone_rules,
     parse_navigation_instruction,
     sort_ocr_detections,
 )
@@ -342,6 +346,94 @@ class TestParkingViolationGeometry(unittest.TestCase):
         self.assertIn(5, by_id)
         self.assertEqual(by_id[5].reason, "restricted_parking")
         self.assertEqual(by_id[5].region_id, "no_park_1")
+
+
+class TestAsyncOCRAndRealRuleSemantics(unittest.TestCase):
+    """Tests for non-blocking AsyncOCRWorker, max_side downscaling, and compound Task 3 rules."""
+
+    def test_async_ocr_worker_non_blocking_latest_overwrite_and_reset(self) -> None:
+        worker = AsyncOCRWorker(sync_mode=False, name="TestAsyncOCR")
+        try:
+            executed: list[int] = []
+
+            def _slow_job(val: int) -> int:
+                time.sleep(0.06)
+                executed.append(val)
+                return val
+
+            t0 = time.perf_counter()
+            worker.submit(lambda: _slow_job(1))
+            time.sleep(0.01)  # let job 1 start
+            # Overwrite pending slot multiple times -> only latest pending (4) should run after 1!
+            worker.submit(lambda: _slow_job(2))
+            worker.submit(lambda: _slow_job(3))
+            worker.submit(lambda: _slow_job(4))
+            submit_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(submit_ms, 30.0, f"Async submit blocked unexpectedly: {submit_ms:.1f}ms")
+
+            collected: list[int] = []
+            deadline = time.perf_counter() + 1.0
+            while time.perf_counter() < deadline and 4 not in collected:
+                collected.extend(worker.poll())
+                time.sleep(0.01)
+
+            self.assertIn(4, collected)
+            self.assertNotIn(2, executed, "Stale pending job 2 should have been overwritten")
+            self.assertNotIn(3, executed, "Stale pending job 3 should have been overwritten")
+
+            # Reset must discard stale in-flight result
+            worker.submit(lambda: _slow_job(99))
+            time.sleep(0.01)
+            worker.reset()
+            time.sleep(0.08)
+            self.assertEqual(worker.poll(), [], "Post-reset stale in-flight result must be discarded")
+        finally:
+            worker.stop()
+
+    def test_preprocess_frame_max_side_downscale(self) -> None:
+        big = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+        out = SignboardOCR.preprocess_frame(big, input_format="bgr", enhance_contrast=False, max_side=960)
+        self.assertLessEqual(max(out.shape[0], out.shape[1]), 960)
+        self.assertEqual(out.shape[1], 960)
+        self.assertEqual(out.shape[0], 540)
+
+    def test_real_task3_compound_rules_blue_sedan_and_tricycle(self) -> None:
+        # Both newline-separated and single-line colon-less real MetaCar formats
+        for raw in ("R01不允许蓝色小轿车\nR02禁止三轮车", "R01不允许蓝色小轿车 R02禁止三轮车"):
+            rules = parse_function_zone_rules(raw)
+            self.assertEqual(len(rules), 2, f"Failed splitting {raw!r} -> {rules}")
+            r1, r2 = rules
+            self.assertEqual(r1.rule_code, "R01")
+            self.assertEqual(r1.mode, "forbid")
+            self.assertEqual(r1.feature_type, "color")
+            self.assertEqual(r1.target_value, "blue")
+            self.assertEqual(r1.secondary_vehicle_type, "car")
+
+            self.assertEqual(r2.rule_code, "R02")
+            self.assertEqual(r2.mode, "forbid")
+            self.assertEqual(r2.feature_type, "vehicle_type")
+            self.assertEqual(r2.target_value, "tricycle")
+
+            # Blue sedan violates R01, complies with R02
+            self.assertTrue(is_function_zone_violation(r1, vehicle_color="blue", vehicle_type="sedan"))
+            self.assertFalse(is_function_zone_violation(r2, vehicle_color="blue", vehicle_type="sedan"))
+
+            # Red sedan complies with both
+            self.assertFalse(is_function_zone_violation(r1, vehicle_color="red", vehicle_type="sedan"))
+            self.assertFalse(is_function_zone_violation(r2, vehicle_color="red", vehicle_type="sedan"))
+
+            # Blue tricycle violates R02, must NOT false-positive R01 ("蓝色小轿车")!
+            self.assertFalse(is_function_zone_violation(r1, vehicle_color="blue", vehicle_type="tricycle"))
+            self.assertTrue(is_function_zone_violation(r2, vehicle_color="blue", vehicle_type="tricycle"))
+
+        # Single non-R01 rule without colon preserves exact code R02
+        single_r2 = parse_function_zone_rules("R02禁止三轮车")
+        self.assertEqual(len(single_r2), 1)
+        self.assertEqual(single_r2[0].rule_code, "R02")
+
+        # Compact tricycle dimensions beat noisy visual/CAR prior
+        fused_tri, _ = fuse_vehicle_type("suv", 0.75, ObstacleType.CAR, length_m=2.8, width_m=1.3, height_m=1.6)
+        self.assertEqual(fused_tri, "tricycle")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,17 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
-from core.geometry import OBB2D, clamp, metacar_ori_z_to_yaw, obb_distance, wrap_angle
+from core.geometry import OBB2D, angle_diff, clamp, metacar_ori_z_to_yaw, obb_distance, wrap_angle
+
+_NON_OCCLUDING_TYPE_NAMES = frozenset(
+    {
+        "PARKING_SLOT",
+        "ROAD_MARK",
+        "TRAFFIC_SIGN",
+        "TRAFFIC_LIGHT",
+        "SPEED_LIMIT_SIGN",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -65,8 +75,9 @@ def _camera_intrinsics(cam_info: Any, img_w: int, img_h: int) -> tuple[float, fl
     if mat and len(mat) >= 9:
         fx = float(mat[0])
         fy = float(mat[4])
-        cx = float(mat[2])
-        cy = float(mat[5])
+        # Support both standard row-major [fx, 0, cx, 0, fy, cy, 0, 0, 1] and column-major transpose
+        cx = float(mat[2]) if abs(float(mat[2])) > 1.0 else float(mat[6])
+        cy = float(mat[5]) if abs(float(mat[5])) > 1.0 else float(mat[7])
         if fx > 10.0 and fy > 10.0 and 0.0 < cx < w * 1.5 and 0.0 < cy < h * 1.5:
             scale_x = float(img_w) / float(w)
             scale_y = float(img_h) / float(h)
@@ -74,10 +85,30 @@ def _camera_intrinsics(cam_info: Any, img_w: int, img_h: int) -> tuple[float, fl
 
     fov_deg = float(getattr(cam_info, "fov", 0.0) or 60.0)
     fov_deg = clamp(fov_deg, 20.0, 140.0)
-    # MetaCar / Unity FOV may be vertical or horizontal; horizontal ~60-90 deg gives robust projection.
-    fx = (0.5 * float(img_w)) / max(1e-4, math.tan(0.5 * math.radians(fov_deg)))
-    fy = fx
-    return fx, fy, 0.5 * float(img_w), 0.5 * float(img_h)
+    # Unity/MetaCar Camera.fieldOfView is vertical FOV (typically 45-75 deg); >80 deg is usually horizontal.
+    ref_dim = float(img_h) if fov_deg <= 80.0 else float(img_w)
+    f_px = (0.5 * ref_dim) / max(1e-4, math.tan(0.5 * math.radians(fov_deg)))
+    return f_px, f_px, 0.5 * float(img_w), 0.5 * float(img_h)
+
+
+def _infer_cameras_use_world_ori(cam_infos: Sequence[Any], ego_yaw_rad: float) -> bool | None:
+    """Detect whether CameraInfo.orientation reports world Euler angles even when ego is near (0, 0)."""
+    if abs(wrap_angle(ego_yaw_rad)) < math.radians(22.0):
+        return None
+    for c in cam_infos:
+        cid = str(getattr(c, "id", "") or "").lower()
+        if cid in ("0", "front", "front_cam", "main", "center"):
+            ori = getattr(c, "orientation", None)
+            if ori is None:
+                return None
+            oz = float(getattr(ori, "ori_z", 0.0))
+            if abs(oz) <= 1e-2:
+                return False
+            cam_world_if_abs = metacar_ori_z_to_yaw(oz)
+            if abs(angle_diff(cam_world_if_abs, ego_yaw_rad)) < math.radians(15.0):
+                return True
+            return False
+    return None
 
 
 def resolve_camera_world_pose(
@@ -86,6 +117,7 @@ def resolve_camera_world_pose(
     ego_y: float,
     ego_z: float,
     ego_yaw_rad: float,
+    ori_is_world: bool | None = None,
 ) -> tuple[float, float, float, float, float]:
     """Resolve camera world position (cx, cy, cz), world yaw_ccw (rad), and pitch (rad).
 
@@ -115,7 +147,9 @@ def resolve_camera_world_pose(
         wx = ego_x + px * c - py * s
         wy = ego_y + px * s + py * c
         wz = ego_z + (pz if pz > 0.1 else 1.5)
-        if abs(oz) > 1e-3:
+        if ori_is_world is True:
+            cam_yaw = metacar_ori_z_to_yaw(oz)
+        elif abs(oz) > 1e-3:
             cam_yaw = wrap_angle(ego_yaw_rad + metacar_ori_z_to_yaw(oz))
         else:
             inferred = _infer_cam_yaw_from_id(str(getattr(cam_info, "id", "")))
@@ -181,9 +215,9 @@ def _obstacle_3d_corners(obs: Any) -> list[tuple[float, float, float]]:
     c = math.cos(yaw)
     s = math.sin(yaw)
 
-    # MetaCar pos_z may be ground level or box center; include [oz, oz + height] safely.
-    z_bot = oz
-    z_top = oz + height
+    # MetaCar pos_z is typically ground level; pad slightly so roof/hood stickers are never clipped.
+    z_bot = max(0.0, oz - 0.12) if oz >= 0.0 else (oz - 0.12)
+    z_top = oz + height + 0.15
     corners: list[tuple[float, float, float]] = []
     for lx in (-hl, hl):
         for ly in (-hw, hw):
@@ -217,6 +251,14 @@ def _is_occluded_2d(
         oid = getattr(obs, "id", None)
         if oid == target_id:
             continue
+        # Never treat flat ground markings / parking slots / overhead signs as visual occluders!
+        otype = getattr(obs, "type", None)
+        tname = getattr(otype, "name", str(otype or "")).upper()
+        if tname in _NON_OCCLUDING_TYPE_NAMES:
+            continue
+        obs_h = float(getattr(obs, "height", 1.5))
+        if obs_h < 0.35:
+            continue
         obs_dist = math.hypot(float(obs.pos_x) - cam_xy[0], float(obs.pos_y) - cam_xy[1])
         if obs_dist >= dist - 0.5 or obs_dist < 0.5:
             continue
@@ -243,7 +285,7 @@ def project_obstacle_crops(
     other_obstacles: Sequence[Any] = (),
     min_dist_m: float = 1.5,
     max_dist_m: float = 28.0,
-    expand_ratio: float = 0.14,
+    expand_ratio: float = 0.16,
     min_box_px: int = 28,
 ) -> list[ProjectedCrop]:
     """Project a single 3D obstacle into all available ego RGB cameras and rank crops by quality."""
@@ -257,6 +299,7 @@ def project_obstacle_crops(
         return []
 
     cam_info_map: dict[str, Any] = {str(getattr(c, "id", "")): c for c in cam_infos}
+    ori_is_world = _infer_cameras_use_world_ori(cam_infos, ego_yaw_rad)
     corners_3d = _obstacle_3d_corners(target_obs)
     tx = float(getattr(target_obs, "pos_x", 0.0))
     ty = float(getattr(target_obs, "pos_y", 0.0))
@@ -279,13 +322,15 @@ def project_obstacle_crops(
 
             cam_info = _DefaultCam()
 
-        cam_pose = resolve_camera_world_pose(cam_info, ego_x, ego_y, ego_z, ego_yaw_rad)
+        cam_pose = resolve_camera_world_pose(
+            cam_info, ego_x, ego_y, ego_z, ego_yaw_rad, ori_is_world=ori_is_world
+        )
         dist = math.hypot(tx - cam_pose[0], ty - cam_pose[1])
         if not (min_dist_m <= dist <= max_dist_m):
             continue
 
         bearing = wrap_angle(math.atan2(ty - cam_pose[1], tx - cam_pose[0]) - cam_pose[3])
-        if abs(bearing) > math.radians(65.0):
+        if abs(bearing) > math.radians(72.0):
             continue
 
         if other_obstacles and _is_occluded_2d((cam_pose[0], cam_pose[1]), (tx, ty), tid, other_obstacles):
@@ -324,7 +369,7 @@ def project_obstacle_crops(
         inter_x = max(0.0, min(raw_x2, float(w)) - max(raw_x1, 0.0))
         inter_y = max(0.0, min(raw_y2, float(h)) - max(raw_y1, 0.0))
         visible_ratio = clamp((inter_x * inter_y) / (raw_w * raw_h), 0.0, 1.0)
-        if visible_ratio < 0.35:
+        if visible_ratio < 0.30:
             continue
 
         crop = img[y1:y2, x1:x2].copy()

@@ -47,12 +47,14 @@ class RobustLongitudinalController(LongitudinalController):
         self.disable_kickdown_probe = disable_kickdown_probe
         self._last_dt: float = 0.033
         self._robust_stall_time: float = 0.0
+        self._high_gear_reconfirm_time: float = 0.0
         self._last_urgent_brake: bool = False
         self._last_stop_dist: float | None = None
 
     def reset(self) -> None:
         super().reset()
         self._robust_stall_time = 0.0
+        self._high_gear_reconfirm_time = 0.0
         self._last_urgent_brake = False
         self._last_stop_dist = None
 
@@ -86,6 +88,7 @@ class RobustLongitudinalController(LongitudinalController):
             "_shift_stm_exhausted",
             "_gear_shift_hold_time",
             "_robust_stall_time",
+            "_high_gear_reconfirm_time",
         )
         for attr in scalar_attrs:
             if hasattr(other, attr) and hasattr(self, attr):
@@ -117,8 +120,8 @@ class RobustLongitudinalController(LongitudinalController):
             self._shift_stage_frames = 0
 
     def _step_shift_stm(self, speed_pos: float, a_est: float) -> float:
-        """Guard STM upshift against 2nd-gear kickdown spikes and 5 Hz multiagent pulses."""
-        if self.disable_kickdown_probe or self.low_rate_mode or self._last_dt > 0.08:
+        """Guard STM upshift against 2nd-gear kickdown spikes and low-rate multiagent pulses."""
+        if self.disable_kickdown_probe or self.low_rate_mode or self._last_dt > 0.085:
             self._in_high_gear = True
             self._ever_in_high_gear = True
             self._reset_shift_stm()
@@ -286,6 +289,8 @@ class RobustLongitudinalController(LongitudinalController):
         reverse: bool = False,
         steering_cmd: float = 0.0,
         actual_gear: GearMode | None = None,
+        actual_throttle: float | None = None,
+        actual_brake: float | None = None,
     ) -> LongitudinalOutput:
         dt_eff = max(dt, 1e-3)
         self._last_dt = dt_eff
@@ -308,7 +313,7 @@ class RobustLongitudinalController(LongitudinalController):
             req_lead_decel = (dv * dv) / (2.0 * max(lead_distance - 3.5, 0.5))
         self._last_urgent_brake = (req_stop_decel >= 1.55) or (req_lead_decel >= 1.55)
 
-        # 3. Fix the 0.0040 > 0.004 low-speed stall deadlock BEFORE calling super().compute()!
+        # 3. Fix the 0.0040 > 0.004 low-speed stall deadlock & post-turn 2nd-gear re-latch BEFORE super().compute()!
         want_drive = (
             not reverse
             and not force_hold
@@ -332,9 +337,35 @@ class RobustLongitudinalController(LongitudinalController):
         elif abs(ego_speed) >= 0.90 or self._estimated_accel >= 0.65:
             self._robust_stall_time = max(0.0, self._robust_stall_time - 2.0 * dt_eff)
 
+        # Fast post-turn 2nd-gear re-latch (fixes VLA/Continuous 18 s crawl at 1.1..2.5 m/s!):
+        # When MetaCar slowed below 3.0 m/s in a corner without downshifting out of 2nd gear,
+        # base LongitudinalController cleared `_in_high_gear` and capped 1st-gear throttle <= 0.025,
+        # which can never reach base's 0.032 re-confirm threshold! In real 1st gear, th >= 0.014
+        # produces > +2.5 m/s^2 immediately; sustained < 0.35 m/s^2 at th >= 0.014 proves 2nd gear.
+        if (
+            self._high_torque_1st_gear
+            and self._ever_in_high_gear
+            and not self._in_high_gear
+            and want_drive
+            and slope_rad < 0.04
+            and 0.65 <= ego_speed <= 4.75
+            and self._prev_throttle >= 0.014
+            and self._estimated_accel < 0.35
+            and self._inst_accel < 0.50
+            and (actual_throttle is None or actual_throttle >= 0.012)
+        ):
+            self._high_gear_reconfirm_time += dt_eff
+            if self._high_gear_reconfirm_time >= 0.45:
+                self._in_high_gear = True
+                self._high_gear_reconfirm_time = 0.0
+                self._accel_throttle_cmd = max(self._accel_throttle_cmd, 0.065)
+                self._reset_shift_stm()
+        else:
+            self._high_gear_reconfirm_time = max(0.0, self._high_gear_reconfirm_time - 2.0 * dt_eff)
+
         # 4. In low-rate multiagent mode (3-8 Hz), add latency lookahead margin to stop_distance
         eff_stop_dist = stop_distance
-        if (self.low_rate_mode or dt_eff > 0.08) and stop_distance is not None and ego_speed > 0.5:
+        if (self.low_rate_mode or dt_eff > 0.085) and stop_distance is not None and ego_speed > 0.5:
             latency_m = ego_speed * min(0.32, 0.85 * dt_eff)
             eff_stop_dist = max(0.0, stop_distance - latency_m)
 
@@ -405,10 +436,32 @@ class RobustLongitudinalController(LongitudinalController):
                 if self._recent_brakes:
                     self._recent_brakes[-1] = out.brake
 
-        # 6. Low-rate multiagent (3-8 Hz) single-tick throttle guard (prevents uncalibrated th=0.988 surges!)
-        if (self.low_rate_mode or dt_eff > 0.08) and out.throttle > 0.0 and out.gear == GearMode.DRIVE:
+        # 7. Flat high-gear throttle ceiling + actuator-lag windup protection!
+        # Real MetaCar telemetry proves high-gear aTh >= 0.55 triggers +7.7..+10.7 m/s^2 surges;
+        # capping flat high-gear throttle <= 0.34 and freezing windup when actual_throttle lags
+        # cmd_throttle prevents queue-delay runaway completely.
+        if out.throttle > 0.0 and out.gear == GearMode.DRIVE and not reverse and out.shift_stage != ShiftStage.KICK:
+            capped_th = out.throttle
+            if self._high_torque_1st_gear and self._in_high_gear and slope_rad < 0.04:
+                hg_ceil = 0.28 if (self._inst_accel > 2.6 or self._estimated_accel > 2.4) else 0.34
+                capped_th = min(capped_th, hg_ceil)
+            if actual_throttle is not None:
+                if self._in_high_gear or ego_speed > 5.2:
+                    lag_ceil = max(actual_throttle + 0.14, 0.16)
+                    capped_th = min(capped_th, lag_ceil)
+                elif self._high_torque_1st_gear and slope_rad < 0.04 and ego_speed < 4.7 and actual_throttle < 0.002:
+                    capped_th = min(capped_th, 0.016)
+            if capped_th < out.throttle:
+                out.throttle = max(0.0, capped_th)
+                self._prev_throttle = out.throttle
+                self._accel_throttle_cmd = min(self._accel_throttle_cmd, out.throttle)
+                if self._recent_throttles:
+                    self._recent_throttles[-1] = out.throttle
+
+        # 8. Low-rate multiagent (3-8 Hz) single-tick throttle guard (prevents uncalibrated th=0.988 surges!)
+        if (self.low_rate_mode or dt_eff > 0.085) and out.throttle > 0.0 and out.gear == GearMode.DRIVE:
             max_step_th = 0.085 if ego_speed < 5.0 else 0.14
-            max_abs_th = 0.35 if ego_speed < 6.0 else 0.50
+            max_abs_th = 0.35 if ego_speed < 6.0 else 0.42
             guarded_th = min(out.throttle, prev_th_before + max_step_th, max_abs_th)
             if self._inst_accel > 2.4 or self._estimated_accel > 2.1:
                 guarded_th = min(guarded_th, prev_th_before * 0.65)
@@ -417,6 +470,33 @@ class RobustLongitudinalController(LongitudinalController):
                 self._prev_throttle = out.throttle
                 if self._recent_throttles:
                     self._recent_throttles[-1] = out.throttle
+
+        # 9. Hard speed-limit ceiling protection (strict compliance for 15 km/h, 30 km/h, and 60 km/h limits!)
+        if speed_limit_mps is not None and not reverse and not force_hold and out.gear == GearMode.DRIVE:
+            overspeed = ego_speed - speed_limit_mps
+            if overspeed >= -0.10 and out.throttle > 0.0:
+                out.throttle = 0.0
+                self._prev_throttle = 0.0
+                if self._recent_throttles:
+                    self._recent_throttles[-1] = 0.0
+            if overspeed > 0.15 and out.brake <= 0.0 and (-self._inst_accel) < 2.8 and (-self._estimated_accel) < 2.6:
+                trim_br = clamp(0.032 + 0.025 * overspeed, 0.032, 0.068)
+                br_sup, _, abs_ph = self._apply_abs_supervision(
+                    brake=trim_br,
+                    a_est=self._estimated_accel,
+                    a_inst=self._inst_accel,
+                    speed=ego_speed,
+                    dt=dt_eff,
+                    metacar_brake_mode=self._high_gain_brake,
+                    urgent_stop=False,
+                    slope_brake_ff=0.0,
+                    abs_steer=abs_steer,
+                )
+                out.brake = br_sup
+                out.abs_phase = abs_ph
+                self._prev_brake = out.brake
+                if self._recent_brakes:
+                    self._recent_brakes[-1] = out.brake
 
         # Hard invariant: strictly mutually exclusive throttle and brake
         if out.throttle > 0.0 and out.brake > 0.0:
